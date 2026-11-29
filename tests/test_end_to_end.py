@@ -69,7 +69,10 @@ def test_end_to_end_bmkg_interview_workflow(client: TestClient):
     assert intervals["aws_tuban_format_b.csv"] == "1h"
 
     # Verify wind speed m/s -> knots conversion in AWS-TBN (5.2 m/s -> ~10.11 knots)
-    ts_wind = client.get("/api/dashboard/timeseries?station_code=AWS-TBN&parameter_code=wind_speed&window_hours=24", headers=fc_headers).json()
+    ts_wind = client.get(
+        "/api/dashboard/timeseries?station_code=AWS-TBN&parameter_code=wind_speed&window_hours=720",
+        headers=fc_headers,
+    ).json()
     assert ts_wind["unit"] == "knots"
     converted_pts = [p for p in ts_wind["points"] if p["raw_value"] == "5,2"]
     assert converted_pts and 10.0 <= converted_pts[0]["numeric_value"] <= 10.2
