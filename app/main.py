@@ -6,10 +6,11 @@ import uuid
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import text
+from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.auth import create_token, get_current_user, require_roles, verify_password
 from app.config import APP_TITLE, BASE_DIR
@@ -132,145 +133,194 @@ def get_dashboard(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    obs_q = db.query(ObservationRecord)
-    case_q = db.query(AnomalyCase)
+    obs_filters = []
+    case_filters = []
 
     if start_date:
         try:
             dt_start = datetime.strptime(start_date, "%Y-%m-%d")
-            obs_q = obs_q.filter(ObservationRecord.observed_at >= dt_start)
-            case_q = case_q.filter(AnomalyCase.observed_at >= dt_start)
+            obs_filters.append(ObservationRecord.observed_at >= dt_start)
+            case_filters.append(AnomalyCase.observed_at >= dt_start)
         except ValueError:
             pass
     if end_date:
         try:
             dt_end = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
-            obs_q = obs_q.filter(ObservationRecord.observed_at <= dt_end)
-            case_q = case_q.filter(AnomalyCase.observed_at <= dt_end)
+            obs_filters.append(ObservationRecord.observed_at <= dt_end)
+            case_filters.append(AnomalyCase.observed_at <= dt_end)
         except ValueError:
             pass
     if station_code and station_code != "ALL":
-        obs_q = obs_q.filter(ObservationRecord.station_code == station_code)
-        case_q = case_q.filter(AnomalyCase.station_code == station_code)
+        obs_filters.append(ObservationRecord.station_code == station_code)
+        case_filters.append(AnomalyCase.station_code == station_code)
     if parameter_code and parameter_code != "ALL":
-        obs_q = obs_q.filter(ObservationRecord.parameter_code == parameter_code)
-        case_q = case_q.filter(AnomalyCase.parameter_code == parameter_code)
+        obs_filters.append(ObservationRecord.parameter_code == parameter_code)
+        case_filters.append(AnomalyCase.parameter_code == parameter_code)
     if interval_type and interval_type != "ALL":
-        obs_q = obs_q.filter(ObservationRecord.interval_type == interval_type)
+        obs_filters.append(ObservationRecord.interval_type == interval_type)
 
-    observations = obs_q.all()
-    cases = case_q.all()
     now = utcnow()
+    non_missing_expr = case(
+        (and_(or_(ObservationRecord.qc_rule_triggered.is_(None), ObservationRecord.qc_rule_triggered != "Missing Data"), ObservationRecord.numeric_value.isnot(None)), 1),
+        else_=0,
+    )
+    schema_valid_expr = case((ObservationRecord.schema_valid.is_(True), 1), else_=0)
+    valid_expr = case((ObservationRecord.qc_status == "Valid", 1), else_=0)
+    warn_expr = case((ObservationRecord.qc_status == "Warning/Suspect", 1), else_=0)
+    crit_expr = case((ObservationRecord.qc_status == "Critical/Missing", 1), else_=0)
 
-    total_obs = len(observations)
+    # 1. KPI totals via SQL aggregation
+    kpi_row = (
+        db.query(
+            func.count(ObservationRecord.id).label("total"),
+            func.coalesce(func.sum(non_missing_expr), 0).label("non_missing"),
+            func.coalesce(func.sum(schema_valid_expr), 0).label("schema_valid"),
+            func.coalesce(func.sum(valid_expr), 0).label("valid_qc"),
+            func.coalesce(func.sum(warn_expr), 0).label("warning"),
+            func.coalesce(func.sum(crit_expr), 0).label("critical"),
+        )
+        .filter(*obs_filters)
+        .one()
+    )
+
+    total_obs = int(kpi_row.total or 0)
     if total_obs > 0:
-        non_missing = sum(1 for o in observations if o.qc_rule_triggered != "Missing Data" and o.numeric_value is not None)
-        schema_valid_count = sum(1 for o in observations if o.schema_valid)
-        valid_qc_count = sum(1 for o in observations if o.qc_status == "Valid")
-        completeness_pct = round((non_missing / total_obs) * 100, 1)
-        validity_pct = round((schema_valid_count / total_obs) * 100, 1)
-        valid_qc_pct = round((valid_qc_count / total_obs) * 100, 1)
+        completeness_pct = round((int(kpi_row.non_missing) / total_obs) * 100, 1)
+        validity_pct = round((int(kpi_row.schema_valid) / total_obs) * 100, 1)
+        valid_qc_pct = round((int(kpi_row.valid_qc) / total_obs) * 100, 1)
     else:
         completeness_pct = 0.0
         validity_pct = 0.0
         valid_qc_pct = 0.0
 
-    total_anomalies = sum(1 for o in observations if o.qc_status != "Valid")
-    unhandled_cases = sum(1 for c in cases if c.status in ("Open", "In Progress"))
-    resolved_cases = sum(1 for c in cases if c.status in ("Resolved", "Verified"))
-    escalated_cases = sum(1 for c in cases if c.is_escalated or (c.status in ("Open", "In Progress") and c.sla_due_at < now))
+    total_anomalies = int(kpi_row.warning or 0) + int(kpi_row.critical or 0)
 
-    if len(cases) > 0:
-        compliant = sum(
-            1
-            for c in cases
-            if not c.is_escalated and (
-                (c.status in ("Resolved", "Verified") and (c.resolved_at is None or c.resolved_at <= c.sla_due_at))
-                or (c.status in ("Open", "In Progress") and c.sla_due_at >= now)
-            )
+    # 2. Case KPIs & per-station case counts via SQL aggregation
+    open_expr = case((AnomalyCase.status.in_(["Open", "In Progress"]), 1), else_=0)
+    resolved_expr = case((AnomalyCase.status.in_(["Resolved", "Verified"]), 1), else_=0)
+    escalated_expr = case(
+        (or_(AnomalyCase.is_escalated.is_(True), and_(AnomalyCase.status.in_(["Open", "In Progress"]), AnomalyCase.sla_due_at < now)), 1),
+        else_=0,
+    )
+    compliant_expr = case(
+        (
+            and_(
+                AnomalyCase.is_escalated.is_(False),
+                or_(
+                    and_(AnomalyCase.status.in_(["Resolved", "Verified"]), or_(AnomalyCase.resolved_at.is_(None), AnomalyCase.resolved_at <= AnomalyCase.sla_due_at)),
+                    and_(AnomalyCase.status.in_(["Open", "In Progress"]), AnomalyCase.sla_due_at >= now),
+                ),
+            ),
+            1,
+        ),
+        else_=0,
+    )
+
+    case_by_station_rows = (
+        db.query(
+            AnomalyCase.station_code,
+            func.count(AnomalyCase.id).label("total_cases"),
+            func.coalesce(func.sum(open_expr), 0).label("open_cases"),
+            func.coalesce(func.sum(resolved_expr), 0).label("resolved_cases"),
+            func.coalesce(func.sum(escalated_expr), 0).label("escalated_cases"),
+            func.coalesce(func.sum(compliant_expr), 0).label("compliant_cases"),
         )
-        sop_compliance_pct = round((compliant / len(cases)) * 100, 1)
-    else:
-        sop_compliance_pct = 100.0
+        .filter(*case_filters)
+        .group_by(AnomalyCase.station_code)
+        .all()
+    )
 
-    station_agg = {}
-    for o in observations:
-        st = station_agg.setdefault(
-            o.station_code,
-            {
-                "station_code": o.station_code,
-                "station_name": o.station_name,
-                "total": 0,
-                "valid": 0,
-                "warning": 0,
-                "critical": 0,
-                "non_missing": 0,
-                "open_cases": 0,
-                "resolved_cases": 0,
-                "escalated_cases": 0,
-            },
+    case_station_map = {r.station_code: r for r in case_by_station_rows}
+    total_cases = sum(int(r.total_cases) for r in case_by_station_rows)
+    unhandled_cases = sum(int(r.open_cases) for r in case_by_station_rows)
+    resolved_cases = sum(int(r.resolved_cases) for r in case_by_station_rows)
+    escalated_cases = sum(int(r.escalated_cases) for r in case_by_station_rows)
+    compliant_cases = sum(int(r.compliant_cases) for r in case_by_station_rows)
+    sop_compliance_pct = round((compliant_cases / total_cases) * 100, 1) if total_cases > 0 else 100.0
+
+    # 3. Aggregation by Station
+    st_rows = (
+        db.query(
+            ObservationRecord.station_code,
+            func.max(ObservationRecord.station_name).label("station_name"),
+            func.count(ObservationRecord.id).label("total"),
+            func.coalesce(func.sum(non_missing_expr), 0).label("non_missing"),
+            func.coalesce(func.sum(valid_expr), 0).label("valid"),
+            func.coalesce(func.sum(warn_expr), 0).label("warning"),
+            func.coalesce(func.sum(crit_expr), 0).label("critical"),
         )
-        st["total"] += 1
-        if o.qc_rule_triggered != "Missing Data" and o.numeric_value is not None:
-            st["non_missing"] += 1
-        if o.qc_status == "Valid":
-            st["valid"] += 1
-        elif o.qc_status == "Warning/Suspect":
-            st["warning"] += 1
-        else:
-            st["critical"] += 1
-
-    for c in cases:
-        st = station_agg.get(c.station_code)
-        if st:
-            if c.status in ("Open", "In Progress"):
-                st["open_cases"] += 1
-            else:
-                st["resolved_cases"] += 1
-            if c.is_escalated or (c.status in ("Open", "In Progress") and c.sla_due_at < now):
-                st["escalated_cases"] += 1
-
+        .filter(*obs_filters)
+        .group_by(ObservationRecord.station_code)
+        .all()
+    )
     by_station = []
-    for st in sorted(station_agg.values(), key=lambda x: x["warning"] + x["critical"], reverse=True):
-        st["completeness_pct"] = round((st["non_missing"] / st["total"]) * 100, 1) if st["total"] else 0.0
-        by_station.append(st)
-
-    param_agg = {}
-    for o in observations:
-        pm = param_agg.setdefault(
-            o.parameter_code,
+    for r in st_rows:
+        tot = int(r.total)
+        cr = case_station_map.get(r.station_code)
+        by_station.append(
             {
-                "parameter_code": o.parameter_code,
-                "parameter_name": o.parameter_name,
-                "total": 0,
-                "valid": 0,
-                "warning": 0,
-                "critical": 0,
-                "non_missing": 0,
-            },
+                "station_code": r.station_code,
+                "station_name": r.station_name,
+                "total": tot,
+                "valid": int(r.valid),
+                "warning": int(r.warning),
+                "critical": int(r.critical),
+                "non_missing": int(r.non_missing),
+                "completeness_pct": round((int(r.non_missing) / tot) * 100, 1) if tot else 0.0,
+                "open_cases": int(cr.open_cases) if cr else 0,
+                "resolved_cases": int(cr.resolved_cases) if cr else 0,
+                "escalated_cases": int(cr.escalated_cases) if cr else 0,
+            }
         )
-        pm["total"] += 1
-        if o.qc_rule_triggered != "Missing Data" and o.numeric_value is not None:
-            pm["non_missing"] += 1
-        if o.qc_status == "Valid":
-            pm["valid"] += 1
-        elif o.qc_status == "Warning/Suspect":
-            pm["warning"] += 1
-        else:
-            pm["critical"] += 1
+    by_station.sort(key=lambda x: x["warning"] + x["critical"], reverse=True)
 
+    # 4. Aggregation by Parameter
+    pm_rows = (
+        db.query(
+            ObservationRecord.parameter_code,
+            func.max(ObservationRecord.parameter_name).label("parameter_name"),
+            func.count(ObservationRecord.id).label("total"),
+            func.coalesce(func.sum(non_missing_expr), 0).label("non_missing"),
+            func.coalesce(func.sum(valid_expr), 0).label("valid"),
+            func.coalesce(func.sum(warn_expr), 0).label("warning"),
+            func.coalesce(func.sum(crit_expr), 0).label("critical"),
+        )
+        .filter(*obs_filters)
+        .group_by(ObservationRecord.parameter_code)
+        .all()
+    )
     by_parameter = []
-    for pm in sorted(param_agg.values(), key=lambda x: x["warning"] + x["critical"], reverse=True):
-        pm["completeness_pct"] = round((pm["non_missing"] / pm["total"]) * 100, 1) if pm["total"] else 0.0
-        by_parameter.append(pm)
+    for r in pm_rows:
+        tot = int(r.total)
+        by_parameter.append(
+            {
+                "parameter_code": r.parameter_code,
+                "parameter_name": r.parameter_name,
+                "total": tot,
+                "valid": int(r.valid),
+                "warning": int(r.warning),
+                "critical": int(r.critical),
+                "non_missing": int(r.non_missing),
+                "completeness_pct": round((int(r.non_missing) / tot) * 100, 1) if tot else 0.0,
+            }
+        )
+    by_parameter.sort(key=lambda x: x["warning"] + x["critical"], reverse=True)
 
-    violation_counts = {}
-    for o in observations:
-        if o.qc_status != "Valid":
-            v = o.qc_rule_triggered or "Lainnya"
-            violation_counts[v] = violation_counts.get(v, 0) + 1
-
-    by_violation = [{"violation_type": k, "count": v} for k, v in sorted(violation_counts.items(), key=lambda kv: kv[1], reverse=True)]
+    # 5. Aggregation by Violation Type
+    v_rows = (
+        db.query(
+            func.coalesce(ObservationRecord.qc_rule_triggered, "Lainnya").label("violation_type"),
+            func.count(ObservationRecord.id).label("count"),
+        )
+        .filter(ObservationRecord.qc_status != "Valid", *obs_filters)
+        .group_by(ObservationRecord.qc_rule_triggered)
+        .all()
+    )
+    by_violation = sorted(
+        [{"violation_type": r.violation_type, "count": int(r.count)} for r in v_rows],
+        key=lambda x: x["count"],
+        reverse=True,
+    )
 
     return {
         "kpis": {
@@ -313,6 +363,11 @@ def get_dashboard_timeseries(
         .order_by(ObservationRecord.observed_at.asc())
         .all()
     )
+    # Downsample if a high-frequency dataset has > 400 points in the window, always keeping anomalies
+    if len(rows) > 400:
+        step = max(1, len(rows) // 350)
+        rows = [r for idx, r in enumerate(rows) if idx % step == 0 or r.qc_status != "Valid"]
+
     return {
         "station_code": station_code,
         "station_name": latest.station_name,
@@ -351,11 +406,13 @@ async def upload_etl_files(
     for f in files:
         content = await f.read()
         try:
-            summary = process_etl_upload(db, content, f.filename or "upload.csv", current_user)
+            summary = await run_in_threadpool(process_etl_upload, db, content, f.filename or "upload.csv", current_user)
             results.append(summary)
         except ValueError as exc:
+            db.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
+            db.rollback()
             raise HTTPException(status_code=500, detail=f"Gagal memproses '{f.filename}': {exc}") from exc
 
     return {
@@ -474,6 +531,7 @@ def list_anomalies(
     status_filter: Optional[str] = Query(default=None, alias="status"),
     assigned_to_me: bool = Query(default=False),
     search: Optional[str] = Query(default=None),
+    limit: int = Query(default=250, le=1000),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -498,7 +556,7 @@ def list_anomalies(
             | (AnomalyCase.assigned_pic_name.ilike(pattern))
         )
 
-    cases = q.order_by(AnomalyCase.detected_at.desc(), AnomalyCase.id.desc()).all()
+    cases = q.order_by(AnomalyCase.detected_at.desc(), AnomalyCase.id.desc()).limit(limit).all()
     now = utcnow()
     return [_serialize_case(c, now) for c in cases]
 
@@ -863,6 +921,27 @@ def list_sop_guides(current_user: User = Depends(get_current_user), db: Session 
 # ==================== STATIC FRONTEND ====================
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def serve_favicon():
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+        '<rect width="64" height="64" rx="14" fill="#1d4ed8"/>'
+        '<circle cx="32" cy="32" r="12" fill="none" stroke="#fff" stroke-width="4"/>'
+        '<path d="M32 8v8M32 48v8M8 32h8M48 32h8M15 15l6 6M43 43l6 6M15 49l6-6M43 21l6-6" '
+        'stroke="#7dd3fc" stroke-width="4" stroke-linecap="round"/></svg>'
+    )
+    return Response(content=svg, media_type="image/svg+xml")
+
+
+@app.get("/service-worker.js", include_in_schema=False)
+def serve_noop_service_worker():
+    js = (
+        "self.addEventListener('install', () => self.skipWaiting());\n"
+        "self.addEventListener('activate', () => self.registration.unregister());\n"
+    )
+    return Response(content=js, media_type="application/javascript")
 
 
 @app.get("/")

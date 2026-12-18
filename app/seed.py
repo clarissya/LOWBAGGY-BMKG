@@ -332,12 +332,14 @@ def seed_baseline_observations(db: Session) -> None:
     crit_cnt = 0
     case_idx = 1
 
-    # Generate 24 hours of realistic hourly temperature & pressure + wind (knots) for 3 maritime stations
+    # Generate 24 hours of realistic hourly observations for all 5 parameters across 3 maritime stations
     for h_offset in range(23, -1, -1):
         obs_time = now - timedelta(hours=h_offset)
         diurnal = math.sin((obs_time.hour - 8) * math.pi / 12.0)
         for st_idx, (scode, sname) in enumerate(stations_meta):
             base_temp = round(28.5 + 3.2 * diurnal + st_idx * 0.3, 1)
+            base_rh = round(78.0 - 9.0 * diurnal + st_idx * 1.5, 1)
+            base_rain = round(2.5 if (h_offset in (6, 7) and st_idx == 1) else 0.0, 1)
             base_press = round(1010.5 - 1.2 * diurnal + st_idx * 0.2, 1)
             base_wind = round(11.0 + 3.0 * max(0, diurnal) + st_idx * 1.1, 1)  # in knots
 
@@ -372,6 +374,8 @@ def seed_baseline_observations(db: Session) -> None:
 
             records_to_add = [
                 ("temperature", "Suhu Udara (T2M)", temp_raw, temp_val, "°C", temp_status, temp_rule, temp_detail, temp_svalid),
+                ("humidity", "Kelembaban Relatif (RH)", str(base_rh), base_rh, "%", "Valid", None, "Lolos seluruh validasi WMO-No. 8", True),
+                ("rainfall", "Curah Hujan (RR)", str(base_rain), base_rain, "mm", "Valid", None, "Lolos seluruh validasi WMO-No. 8", True),
                 ("pressure", "Tekanan Udara (SLP/mb)", press_raw, press_val, "hPa", press_status, press_rule, press_detail, press_svalid),
                 ("wind_speed", "Kecepatan Angin (WS)", wind_raw, wind_val, "knots", wind_status, wind_rule, wind_detail, wind_svalid),
             ]

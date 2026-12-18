@@ -1042,9 +1042,57 @@ tr.clickable-row {
   transition: all 0.16s ease;
 }
 
-.dropzone:hover {
+.dropzone:hover,
+.dropzone.is-dragover {
   border-color: var(--blue);
   background: #e0f2fe;
+}
+
+.dropzone.has-files {
+  border-style: solid;
+  border-color: var(--blue);
+  background: #eff6ff;
+}
+
+.upload-progress {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.upload-progress-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--navy);
+  margin-bottom: 8px;
+}
+
+.upload-progress-head strong {
+  margin-left: auto;
+  color: var(--blue-dark);
+}
+
+.spinner {
+  width: 15px;
+  height: 15px;
+  border: 2.5px solid #bfdbfe;
+  border-top-color: var(--blue);
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  transform: none !important;
 }
 
 .dropzone input[type="file"] {

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Platform Monitoring Kualitas Data &amp; Tata Kelola Observasi BMKG</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -364,8 +365,19 @@
                   <div class="dropzone-text">Pilih atau seret file CSV / Excel ke area ini</div>
                   <div id="etl-selected-files" class="muted small mt-6">Belum ada file dipilih</div>
                 </div>
+                <div id="etl-progress-box" class="upload-progress hidden mt-12">
+                  <div class="upload-progress-head">
+                    <span class="spinner"></span>
+                    <span id="etl-progress-label">Mengunggah file ke server...</span>
+                    <strong id="etl-progress-pct">0%</strong>
+                  </div>
+                  <div class="progress-track">
+                    <div id="etl-progress-bar" class="progress-fill bg-blue"></div>
+                  </div>
+                </div>
+                <div id="etl-error-box" class="alert alert-error hidden mt-12"></div>
                 <div class="btn-row mt-12">
-                  <button type="submit" class="btn btn-primary">Jalankan ETL &amp; Mesin QC</button>
+                  <button type="submit" id="etl-submit-btn" class="btn btn-primary">Jalankan ETL &amp; Mesin QC</button>
                   <button type="button" id="etl-demo-sample-btn" class="btn btn-sky">
                     Demo: Unggah 3 Sampel AWS Maritim
                   </button>

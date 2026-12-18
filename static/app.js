@@ -216,6 +216,11 @@ async function loadFilterOptions() {
 
   populateSelect("trend-station", meta.stations, "station_code", "station_name", null);
   populateSelect("trend-param", meta.parameters, "parameter_code", "display_name", null);
+
+  const trendSt = document.getElementById("trend-station");
+  const trendPm = document.getElementById("trend-param");
+  if (Array.from(trendSt.options).some((o) => o.value === "AWS-TPRK")) trendSt.value = "AWS-TPRK";
+  if (Array.from(trendPm.options).some((o) => o.value === "temperature")) trendPm.value = "temperature";
 }
 
 function switchPage(pageName) {
@@ -461,6 +466,70 @@ async function loadEtlPage() {
     .join("");
 }
 
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function setEtlBusy(isBusy, labelText = "", pct = 0) {
+  const box = document.getElementById("etl-progress-box");
+  const label = document.getElementById("etl-progress-label");
+  const pctEl = document.getElementById("etl-progress-pct");
+  const bar = document.getElementById("etl-progress-bar");
+  const submitBtn = document.getElementById("etl-submit-btn");
+  const demoBtn = document.getElementById("etl-demo-sample-btn");
+  const resetBtn = document.getElementById("etl-reset-demo-btn");
+
+  submitBtn.disabled = isBusy;
+  demoBtn.disabled = isBusy;
+  resetBtn.disabled = isBusy;
+  submitBtn.textContent = isBusy ? "Sedang Memproses..." : "Jalankan ETL & Mesin QC";
+
+  if (isBusy) {
+    box.classList.remove("hidden");
+    label.textContent = labelText || "Mengunggah file...";
+    pctEl.textContent = `${pct}%`;
+    bar.style.width = `${pct}%`;
+  } else {
+    box.classList.add("hidden");
+  }
+}
+
+function uploadFilesWithProgress(formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/etl/upload");
+    if (state.token) {
+      xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        const pct = Math.round((ev.loaded / ev.total) * 100);
+        onProgress(pct, ev.loaded, ev.total);
+      }
+    };
+    xhr.onload = () => {
+      let data = {};
+      try {
+        data = JSON.parse(xhr.responseText || "{}");
+      } catch (_) {}
+      if (xhr.status === 401) {
+        logout();
+        reject(new Error("Sesi berakhir, silakan login ulang."));
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        reject(new Error(data.detail || `Upload gagal (HTTP ${xhr.status}).`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Koneksi ke server terputus saat mengunggah file."));
+    xhr.send(formData);
+  });
+}
+
 function renderEtlResult(resp) {
   const card = document.getElementById("etl-result-card");
   const body = document.getElementById("etl-result-body");
@@ -484,7 +553,13 @@ function renderEtlResult(resp) {
     .join("");
 
   body.innerHTML = `
-    <div class="alert alert-info">${escapeHtml(resp.message)}</div>
+    <div class="alert alert-info" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <span>${escapeHtml(resp.message)}</span>
+      <span class="btn-row">
+        <button type="button" class="btn btn-primary btn-sm" onclick="switchPage('dashboard')">Lihat Dashboard</button>
+        <button type="button" class="btn btn-outline btn-sm" onclick="switchPage('anomalies')">Lihat Anomali</button>
+      </span>
+    </div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -805,15 +880,34 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   const fileInput = document.getElementById("etl-file-input");
-  fileInput.addEventListener("change", () => {
-    const names = Array.from(fileInput.files).map((f) => f.name);
-    document.getElementById("etl-selected-files").textContent = names.length
-      ? `${names.length} file dipilih: ${names.join(", ")}`
-      : "Belum ada file dipilih";
+  const dropzone = document.getElementById("etl-dropzone");
+  const updateSelectedLabel = () => {
+    const files = Array.from(fileInput.files || []);
+    const infoEl = document.getElementById("etl-selected-files");
+    if (files.length) {
+      const desc = files.map((f) => `${f.name} (${formatBytes(f.size)})`).join(", ");
+      infoEl.innerHTML = `<span class="badge badge-blue">File Siap Diproses</span> <strong>${files.length} file:</strong> ${escapeHtml(desc)}`;
+      dropzone.classList.add("has-files");
+    } else {
+      infoEl.textContent = "Belum ada file dipilih";
+      dropzone.classList.remove("has-files");
+    }
+  };
+  fileInput.addEventListener("change", updateSelectedLabel);
+  dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("is-dragover");
+  });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("is-dragover"));
+  dropzone.addEventListener("drop", () => {
+    dropzone.classList.remove("is-dragover");
+    setTimeout(updateSelectedLabel, 50);
   });
 
   document.getElementById("etl-upload-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const errBox = document.getElementById("etl-error-box");
+    errBox.classList.add("hidden");
     if (!fileInput.files.length) {
       showToast("Pilih minimal satu file CSV atau Excel terlebih dahulu.", "error");
       return;
@@ -821,36 +915,61 @@ document.addEventListener("DOMContentLoaded", () => {
     const formData = new FormData();
     Array.from(fileInput.files).forEach((f) => formData.append("files", f));
     try {
-      const resp = await apiFetch("/api/etl/upload", { method: "POST", body: formData });
+      setEtlBusy(true, "Mengunggah file ke server...", 0);
+      const resp = await uploadFilesWithProgress(formData, (pct, loaded, total) => {
+        if (pct < 100) {
+          setEtlBusy(true, `Mengunggah file (${formatBytes(loaded)} / ${formatBytes(total)})...`, pct);
+        } else {
+          setEtlBusy(true, "File diterima server! Menjalankan standardisasi & QC WMO-No. 8...", 100);
+        }
+      });
       renderEtlResult(resp);
       showToast(resp.message, "success");
       fileInput.value = "";
-      document.getElementById("etl-selected-files").textContent = "Belum ada file dipilih";
+      updateSelectedLabel();
       await Promise.all([loadEtlPage(), refreshNotifications()]);
     } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
       showToast(err.message, "error");
+    } finally {
+      setEtlBusy(false);
     }
   });
 
   document.getElementById("etl-demo-sample-btn").addEventListener("click", async () => {
+    const errBox = document.getElementById("etl-error-box");
+    errBox.classList.add("hidden");
     try {
+      setEtlBusy(true, "Memproses 3 file sampel AWS Maritim di server...", 100);
       const resp = await apiFetch("/api/etl/import-samples", { method: "POST" });
       renderEtlResult(resp);
       showToast(resp.message, "success");
       await Promise.all([loadEtlPage(), refreshNotifications()]);
     } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
       showToast(err.message, "error");
+    } finally {
+      setEtlBusy(false);
     }
   });
 
   document.getElementById("etl-reset-demo-btn").addEventListener("click", async () => {
+    const errBox = document.getElementById("etl-error-box");
+    errBox.classList.add("hidden");
     try {
+      setEtlBusy(true, "Mereset database ke baseline 24 jam...", 100);
       const resp = await apiFetch("/api/etl/reset-demo", { method: "POST" });
       document.getElementById("etl-result-card").classList.add("hidden");
       showToast(resp.message, "success");
       await Promise.all([loadEtlPage(), refreshNotifications()]);
     } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
       showToast(err.message, "error");
+    } finally {
+      setEtlBusy(false);
     }
   });
 

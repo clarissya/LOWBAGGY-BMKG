@@ -32,9 +32,18 @@ def test_end_to_end_bmkg_interview_workflow(client: TestClient):
     r_reset = client.post("/api/etl/reset-demo", headers=datin_headers)
     assert r_reset.status_code == 200
 
-    # Baseline 24h maritime dataset: 24h * 3 stations * 3 params = 216 observations
+    # Verify favicon & service-worker return 200 (no browser 404 noise)
+    assert client.get("/favicon.ico").status_code == 200
+    assert client.get("/service-worker.js").status_code == 200
+
+    # Baseline 24h maritime dataset: 24h * 3 stations * 5 params = 360 observations
     dash_before = client.get("/api/dashboard", headers=datin_headers).json()
-    assert dash_before["kpis"]["total_observations"] == 216
+    assert dash_before["kpis"]["total_observations"] == 360
+
+    # Verify humidity timeseries also populated on baseline
+    ts_hum = client.get("/api/dashboard/timeseries?station_code=AWS-LMG&parameter_code=humidity&window_hours=24", headers=fc_headers)
+    assert ts_hum.status_code == 200
+    assert len(ts_hum.json()["points"]) == 24
 
     # Check 24h and 72h tendency endpoint for Forecaster
     ts_24 = client.get("/api/dashboard/timeseries?station_code=AWS-TPRK&parameter_code=temperature&window_hours=24", headers=fc_headers)
@@ -77,10 +86,13 @@ def test_end_to_end_bmkg_interview_workflow(client: TestClient):
     converted_pts = [p for p in ts_wind["points"] if p["raw_value"] == "5,2"]
     assert converted_pts and 10.0 <= converted_pts[0]["numeric_value"] <= 10.2
 
-    # Excel upload verification
+    # Excel upload verification (including native datetime & None cells)
     xlsx_buf = io.BytesIO()
     df_xlsx = pd.DataFrame(
-        [{"waktu_obs": "2026-11-25 12:00:00", "stasiun": "AWS-TPRK", "temp_c": 30.2, "wind_ms": 5.0}]
+        [
+            {"waktu_obs": pd.Timestamp("2026-11-25 12:00:00"), "stasiun": "AWS-TPRK", "temp_c": 30.2, "wind_ms": 5.0},
+            {"waktu_obs": pd.Timestamp("2026-11-25 13:00:00"), "stasiun": "AWS-TPRK", "temp_c": None, "wind_ms": 5.5},
+        ]
     )
     df_xlsx.to_excel(xlsx_buf, index=False, engine="openpyxl")
     r_xlsx = client.post(
@@ -89,7 +101,8 @@ def test_end_to_end_bmkg_interview_workflow(client: TestClient):
         files={"files": ("test_tprk.xlsx", xlsx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     assert r_xlsx.status_code == 200, r_xlsx.text
-    assert r_xlsx.json()["batches"][0]["total_rows"] == 2
+    assert r_xlsx.json()["batches"][0]["total_rows"] == 4
+    assert r_xlsx.json()["batches"][0]["critical_count"] == 1
 
     # Step 3: Dashboard updates dynamically & supports interval filter
     dash_after = client.get("/api/dashboard", headers=mgr_headers).json()
@@ -167,6 +180,27 @@ def test_end_to_end_bmkg_interview_workflow(client: TestClient):
     actions = {log["action_type"] for log in audit_logs}
     assert {"DETECTED", "STATUS_CHANGE", "RETURNED_TO_DATIN", "VERIFIED"}.issubset(actions)
     assert client.delete("/api/governance/audit-trail", headers=datin_headers).status_code == 405
+
+    # Step 7: Large-file throughput check (2,000 rows x 5 params = 10,000 observations)
+    rows_csv = ["waktu_obs,stasiun,temp_c,rh_pct,rain_mm,wind_kt,press_hpa"]
+    base_ts = pd.Timestamp("2026-11-01 00:00:00")
+    for i in range(2000):
+        ts_str = (base_ts + pd.Timedelta(minutes=10 * i)).strftime("%Y-%m-%d %H:%M:%S")
+        temp = 28.0 + (i % 6) * 0.2
+        rh = 75.0 + (i % 5) * 0.5
+        rows_csv.append(f"{ts_str},AWS-TPRK,{temp:.1f},{rh:.1f},0.0,10.5,1010.2")
+    big_csv_bytes = "\n".join(rows_csv).encode("utf-8")
+    r_big = client.post(
+        "/api/etl/upload",
+        headers=datin_headers,
+        files={"files": ("large_10k_obs.csv", big_csv_bytes, "text/csv")},
+    )
+    assert r_big.status_code == 200, r_big.text
+    assert r_big.json()["batches"][0]["total_rows"] == 10000
+
+    dash_big = client.get("/api/dashboard", headers=mgr_headers)
+    assert dash_big.status_code == 200
+    assert dash_big.json()["kpis"]["total_observations"] >= 10360
 
     # Reset back to clean 24h baseline
     client.post("/api/etl/reset-demo", headers=datin_headers)

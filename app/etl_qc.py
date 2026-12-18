@@ -21,8 +21,8 @@ from app.models import (
 )
 
 MISSING_TOKENS = {"", "na", "n/a", "nan", "null", "none", "-999", "-999.0", "-9999", "9999", "999.9", "err", "error", "-"}
-TIMESTAMP_ALIASES = {"timestamp", "waktu_obs", "datetime_utc", "datetime", "tanggal_jam", "waktu", "obs_time", "date_time", "tgl_jam"}
-STATION_ALIASES = {"station_code", "kode_aws", "kode_stasiun", "station_id", "stasiun", "station_name", "nama_stasiun", "station"}
+TIMESTAMP_ALIASES = {"timestamp", "waktu_obs", "datetime_utc", "datetime", "tanggal_jam", "waktu", "obs_time", "date_time", "tgl_jam", "date", "tanggal", "time", "datetime_wib", "waktu_wib"}
+STATION_ALIASES = {"station_code", "kode_aws", "kode_stasiun", "station_id", "stasiun", "station_name", "nama_stasiun", "station", "id_stasiun", "nama_aws", "lokasi", "wmo_id"}
 
 
 def utcnow():
@@ -35,7 +35,27 @@ def _norm_col(name: str) -> str:
 
 def _read_dataframe(file_bytes: bytes, filename: str) -> pd.DataFrame:
     lower_name = filename.lower()
-    if lower_name.endswith(".xlsx") or lower_name.endswith(".xls"):
+    if lower_name.endswith(".xlsx"):
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        ws = wb.active
+        rows_iter = ws.iter_rows(values_only=True)
+        header = next(rows_iter, None)
+        if not header:
+            wb.close()
+            return pd.DataFrame()
+        cols = [str(h) if h is not None else f"col_{i}" for i, h in enumerate(header)]
+        ncols = len(cols)
+        data = []
+        for r in rows_iter:
+            row_vals = [("" if v is None else v) for v in r[:ncols]]
+            if len(row_vals) < ncols:
+                row_vals.extend([""] * (ncols - len(row_vals)))
+            data.append(row_vals)
+        wb.close()
+        return pd.DataFrame(data, columns=cols)
+    if lower_name.endswith(".xls"):
         return pd.read_excel(io.BytesIO(file_bytes), dtype=str)
 
     text = file_bytes.decode("utf-8-sig", errors="replace")
@@ -218,26 +238,39 @@ def process_etl_upload(
 
     candidates = []
     parsed_timestamps = []
+    ts_cache: Dict[str, Optional[datetime]] = {}
+    station_cache: Dict[str, Tuple[str, str]] = {}
     fallback_station = filename.split(".")[0].upper()[:16]
 
-    for _, row in df.iterrows():
-        obs_time = _parse_timestamp(row[ts_col])
-        if obs_time is None:
-            obs_time = utcnow().replace(microsecond=0)
-            ts_corrupt = True
-        else:
-            ts_corrupt = False
-            parsed_timestamps.append(obs_time)
+    ts_values = df[ts_col].tolist()
+    st_values = df[st_col].tolist() if st_col else [fallback_station] * len(ts_values)
 
-        raw_st = row[st_col] if st_col else fallback_station
-        station_code, station_name = _resolve_station(raw_st, stations_by_code, stations_by_name)
+    if is_long_format:
+        p_values = df[col_map["parameter"]].tolist()
+        val_col = col_map.get("value") or col_map.get("nilai")
+        v_values = df[val_col].tolist()
 
-        if is_long_format:
-            p_raw = _norm_col(row[col_map["parameter"]])
-            val_col = col_map.get("value") or col_map.get("nilai")
+        for raw_ts, raw_st, raw_p, raw_v in zip(ts_values, st_values, p_values, v_values):
+            ts_key = str(raw_ts).strip()
+            if ts_key not in ts_cache:
+                ts_cache[ts_key] = _parse_timestamp(ts_key)
+            obs_time = ts_cache[ts_key]
+            if obs_time is None:
+                obs_time = utcnow().replace(microsecond=0)
+                ts_corrupt = True
+            else:
+                ts_corrupt = False
+                parsed_timestamps.append(obs_time)
+
+            st_key = str(raw_st).strip()
+            if st_key not in station_cache:
+                station_cache[st_key] = _resolve_station(st_key, stations_by_code, stations_by_name)
+            station_code, station_name = station_cache[st_key]
+
+            p_raw = _norm_col(raw_p)
             dd = alias_to_dd.get(p_raw)
             if dd:
-                num_val, disp_raw, is_miss = _parse_numeric(row[val_col], p_raw, dd.parameter_code)
+                num_val, disp_raw, is_miss = _parse_numeric(raw_v, p_raw, dd.parameter_code)
                 candidates.append(
                     {
                         "observed_at": obs_time,
@@ -250,9 +283,27 @@ def process_etl_upload(
                         "is_missing": is_miss,
                     }
                 )
-        else:
-            for norm_c, orig_c, dd in param_cols:
-                num_val, disp_raw, is_miss = _parse_numeric(row[orig_c], norm_c, dd.parameter_code)
+    else:
+        col_lists = [(norm_c, dd, df[orig_c].tolist()) for norm_c, orig_c, dd in param_cols]
+        for row_idx, (raw_ts, raw_st) in enumerate(zip(ts_values, st_values)):
+            ts_key = str(raw_ts).strip()
+            if ts_key not in ts_cache:
+                ts_cache[ts_key] = _parse_timestamp(ts_key)
+            obs_time = ts_cache[ts_key]
+            if obs_time is None:
+                obs_time = utcnow().replace(microsecond=0)
+                ts_corrupt = True
+            else:
+                ts_corrupt = False
+                parsed_timestamps.append(obs_time)
+
+            st_key = str(raw_st).strip()
+            if st_key not in station_cache:
+                station_cache[st_key] = _resolve_station(st_key, stations_by_code, stations_by_name)
+            station_code, station_name = station_cache[st_key]
+
+            for norm_c, dd, col_data in col_lists:
+                num_val, disp_raw, is_miss = _parse_numeric(col_data[row_idx], norm_c, dd.parameter_code)
                 candidates.append(
                     {
                         "observed_at": obs_time,
@@ -305,6 +356,9 @@ def process_etl_upload(
     critical_count = 0
     new_cases = 0
     stations_seen = set()
+
+    obs_objects: List[ObservationRecord] = []
+    flagged_items: List[Tuple[ObservationRecord, DataDictionary, str, str, str, str, str, str, datetime]] = []
 
     for item in candidates:
         dd: DataDictionary = item["dd"]
@@ -369,25 +423,28 @@ def process_etl_upload(
                                 f"(dari {prev_val} ke {val} dalam {hours_diff:.2f} jam; batas {dd.max_step_per_hour}/jam)."
                             )
 
-                    if val == prev_val and not (dd.parameter_code == "rainfall" and val == 0.0):
+                    # Exclude rainfall <= 0.2 mm (dry 0.0 and single tipping-bucket drizzle ticks)
+                    if val == prev_val and not (dd.parameter_code == "rainfall" and val <= 0.2):
                         new_streak = streak + 1
                     else:
                         new_streak = 1
 
+                    # Scale persistence limit for 10-minute cadence (3x hourly threshold = 2-3 hours)
+                    p_limit = dd.persistence_limit * 3 if interval_type == "10m" else dd.persistence_limit
                     if qc_status == "Valid":
-                        if new_streak >= dd.persistence_limit + 2:
+                        if new_streak >= p_limit + (6 if interval_type == "10m" else 2):
                             qc_status = "Critical/Missing"
                             qc_rule = "Persistence Check"
                             qc_detail = (
                                 f"Sensor macet: nilai konstan {val} {dd.standard_unit} berulang "
-                                f"{new_streak} kali berturut-turut (batas kritis {dd.persistence_limit + 2})."
+                                f"{new_streak} kali berturut-turut (batas kritis {p_limit + (6 if interval_type == '10m' else 2)})."
                             )
-                        elif new_streak >= dd.persistence_limit:
+                        elif new_streak >= p_limit:
                             qc_status = "Warning/Suspect"
                             qc_rule = "Persistence Check"
                             qc_detail = (
                                 f"Indikasi sensor macet: nilai konstan {val} {dd.standard_unit} berulang "
-                                f"{new_streak} kali berturut-turut (batas {dd.persistence_limit})."
+                                f"{new_streak} kali berturut-turut (batas {p_limit})."
                             )
                     last_seen[key] = (obs_at, val, new_streak)
                 else:
@@ -417,62 +474,76 @@ def process_etl_upload(
             schema_valid=schema_valid,
             created_at=now,
         )
-        db.add(obs_rec)
-        db.flush()
+        obs_objects.append(obs_rec)
 
         if qc_status != "Valid":
-            raci = _find_raci(scode, dd.parameter_code, raci_list)
-            sop = _find_sop(qc_rule or "Missing Data", dd.parameter_code, sop_list)
-            sla_hours = raci.sla_hours_critical if qc_status == "Critical/Missing" else raci.sla_hours_warning
-            case_code = f"ANM-{now.strftime('%y%m%d')}-{obs_rec.id:04d}"
+            flagged_items.append((obs_rec, dd, scode, sname, raw_v, qc_status, qc_rule or "Missing Data", qc_detail, obs_at))
 
-            case = AnomalyCase(
-                case_code=case_code,
-                observation_id=obs_rec.id,
-                station_code=scode,
-                station_name=sname,
-                parameter_code=dd.parameter_code,
-                parameter_name=dd.display_name,
-                observed_at=obs_at,
-                raw_value=raw_v,
-                severity=qc_status,
-                violation_type=qc_rule or "Missing Data",
-                diagnostic_message=qc_detail,
-                data_owner=raci.accountable_role,
-                data_steward=raci.consulted_role,
-                responsible_unit=raci.responsible_role,
-                assigned_pic_username=raci.assigned_pic_username,
-                assigned_pic_name=raci.assigned_pic_name,
-                sop_code=sop.sop_code,
-                status="Open",
-                sla_due_at=now + timedelta(hours=sla_hours),
-                is_escalated=False,
-                detected_at=now,
-                updated_at=now,
-            )
-            db.add(case)
-            db.flush()
-            new_cases += 1
+    # Batched multi-row insert for all observations (dramatically faster than per-row flush)
+    db.add_all(obs_objects)
+    db.flush()
 
-            db.add(
-                AuditTrail(
-                    audit_code=f"AUD-{uuid.uuid4().hex[:8].upper()}",
-                    case_id=case.id,
-                    case_code=case_code,
-                    event_time=now,
-                    actor_username=actor.username,
-                    actor_name=actor.full_name,
-                    actor_role=actor.role,
-                    action_type="DETECTED",
-                    previous_status=None,
-                    new_status="Open",
-                    assigned_pic=raci.assigned_pic_name,
-                    notes=(
-                        f"[{qc_rule}] Terdeteksi pada {sname} ({dd.display_name}={raw_v}, interval {interval_type}). "
-                        f"Otomatis ditugaskan ke {raci.assigned_pic_name} ({raci.responsible_role})."
-                    ),
-                )
+    case_objects: List[AnomalyCase] = []
+    case_meta_for_audit: List[Tuple[AnomalyCase, RaciRegistry, str, str, str, str]] = []
+    for obs_rec, dd, scode, sname, raw_v, qc_status, qrule, qc_detail, obs_at in flagged_items:
+        raci = _find_raci(scode, dd.parameter_code, raci_list)
+        sop = _find_sop(qrule, dd.parameter_code, sop_list)
+        sla_hours = raci.sla_hours_critical if qc_status == "Critical/Missing" else raci.sla_hours_warning
+        case_code = f"ANM-{now.strftime('%y%m%d')}-{obs_rec.id:06d}"
+
+        case = AnomalyCase(
+            case_code=case_code,
+            observation_id=obs_rec.id,
+            station_code=scode,
+            station_name=sname,
+            parameter_code=dd.parameter_code,
+            parameter_name=dd.display_name,
+            observed_at=obs_at,
+            raw_value=raw_v,
+            severity=qc_status,
+            violation_type=qrule,
+            diagnostic_message=qc_detail,
+            data_owner=raci.accountable_role,
+            data_steward=raci.consulted_role,
+            responsible_unit=raci.responsible_role,
+            assigned_pic_username=raci.assigned_pic_username,
+            assigned_pic_name=raci.assigned_pic_name,
+            sop_code=sop.sop_code,
+            status="Open",
+            sla_due_at=now + timedelta(hours=sla_hours),
+            is_escalated=False,
+            detected_at=now,
+            updated_at=now,
+        )
+        case_objects.append(case)
+        case_meta_for_audit.append((case, raci, qrule, sname, dd.display_name, raw_v))
+        new_cases += 1
+
+    if case_objects:
+        db.add_all(case_objects)
+        db.flush()
+
+    audit_objects: List[AuditTrail] = []
+    for case, raci, qrule, sname, pname, raw_v in case_meta_for_audit:
+        audit_objects.append(
+            AuditTrail(
+                audit_code=f"AUD-{batch.id:05d}-{case.id:07d}",
+                case_id=case.id,
+                case_code=case.case_code,
+                event_time=now,
+                actor_username=actor.username,
+                actor_name=actor.full_name,
+                actor_role=actor.role,
+                action_type="DETECTED",
+                previous_status=None,
+                new_status="Open",
+                assigned_pic=raci.assigned_pic_name,
+                notes=(
+                    f"[{qrule}] Terdeteksi pada {sname} ({pname}={raw_v}, interval {interval_type}). "
+                    f"Otomatis ditugaskan ke {raci.assigned_pic_name} ({raci.responsible_role})."
+                ),
             )
+        )
 
     batch.total_rows = len(candidates)
     batch.valid_count = valid_count
@@ -480,9 +551,9 @@ def process_etl_upload(
     batch.critical_count = critical_count
     batch.stations_detected = ", ".join(sorted(stations_seen))
 
-    db.add(
+    audit_objects.append(
         AuditTrail(
-            audit_code=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            audit_code=f"AUD-ETL-{batch.id:05d}-{uuid.uuid4().hex[:6].upper()}",
             case_id=None,
             case_code=None,
             event_time=now,
@@ -499,6 +570,7 @@ def process_etl_upload(
             ),
         )
     )
+    db.add_all(audit_objects)
 
     db.commit()
 
