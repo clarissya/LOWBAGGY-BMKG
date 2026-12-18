@@ -29,6 +29,29 @@ class AnomalyStatusUpdate(BaseModel):
     resolution_notes: str = Field(..., min_length=3)
 
 
+class AnomalyInvestigationRequest(BaseModel):
+    cause_category: str = Field(..., description="Faktor Alam | Faktor Teknis | Masalah Data | Belum Diketahui")
+    meteorological_context: bool = False
+    technical_or_external: bool = False
+    needs_observer_confirmation: bool = False
+    analyst_decision: str = Field(..., description="Pertahankan | Tandai Suspect | Koreksi | Interpolasi | Biarkan Kosong")
+    corrected_value: Optional[float] = None
+    decision_reason: str = Field(..., min_length=3)
+
+
+class BulkInvestigationRequest(BaseModel):
+    case_ids: Optional[List[int]] = None
+    select_all_filtered: bool = False
+    filter_station: Optional[str] = None
+    filter_parameter: Optional[str] = None
+    filter_severity: Optional[str] = None
+    filter_status: Optional[str] = None
+    filter_search: Optional[str] = None
+    cause_category: str = Field(..., description="Faktor Alam | Faktor Teknis | Masalah Data | Belum Diketahui")
+    analyst_decision: str = Field(..., description="Pertahankan | Tandai Suspect | Biarkan Kosong | Tugaskan PIC")
+    decision_reason: str = Field(..., min_length=3)
+
+
 class EscalationRequest(BaseModel):
     reason: Optional[str] = "Batas waktu SLA penanganan telah terlewati (Simulasi Eskalasi)."
 

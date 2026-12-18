@@ -1,10 +1,13 @@
 from contextlib import asynccontextmanager
+import csv
 from datetime import datetime, timedelta, timezone
+import io
+import json
 from pathlib import Path
 from typing import List, Optional
 import uuid
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -15,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from app.auth import create_token, get_current_user, require_roles, verify_password
 from app.config import APP_TITLE, BASE_DIR
 from app.database import Base, SessionLocal, engine, get_db
-from app.etl_qc import process_etl_upload
+from app.etl_qc import inspect_etl_file, process_etl_upload
 from app.models import (
     AnomalyCase,
     AuditTrail,
@@ -28,7 +31,9 @@ from app.models import (
     User,
 )
 from app.schemas import (
+    AnomalyInvestigationRequest,
     AnomalyStatusUpdate,
+    BulkInvestigationRequest,
     DataDictionaryCreate,
     DataDictionaryUpdate,
     EscalationRequest,
@@ -48,11 +53,43 @@ def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def _ensure_anomaly_columns(db: Session):
+    table_migrations = {
+        "anomaly_cases": [
+            ("cause_category", "ALTER TABLE anomaly_cases ADD COLUMN cause_category VARCHAR(48)"),
+            ("investigation_checklist", "ALTER TABLE anomaly_cases ADD COLUMN investigation_checklist TEXT"),
+            ("analyst_decision", "ALTER TABLE anomaly_cases ADD COLUMN analyst_decision VARCHAR(48)"),
+            ("corrected_value", "ALTER TABLE anomaly_cases ADD COLUMN corrected_value FLOAT"),
+            ("decision_reason", "ALTER TABLE anomaly_cases ADD COLUMN decision_reason TEXT"),
+            ("decided_by", "ALTER TABLE anomaly_cases ADD COLUMN decided_by VARCHAR(120)"),
+            ("decided_at", "ALTER TABLE anomaly_cases ADD COLUMN decided_at DATETIME"),
+        ],
+        "observation_records": [
+            ("processed_value", "ALTER TABLE observation_records ADD COLUMN processed_value FLOAT"),
+            ("processed_status", "ALTER TABLE observation_records ADD COLUMN processed_status VARCHAR(32)"),
+            ("action_taken", "ALTER TABLE observation_records ADD COLUMN action_taken VARCHAR(48)"),
+            ("action_reason", "ALTER TABLE observation_records ADD COLUMN action_reason TEXT"),
+            ("processed_by", "ALTER TABLE observation_records ADD COLUMN processed_by VARCHAR(120)"),
+            ("processed_at", "ALTER TABLE observation_records ADD COLUMN processed_at DATETIME"),
+        ],
+    }
+    changed = False
+    for table_name, migrations in table_migrations.items():
+        cols = {row[1] for row in db.execute(text(f"PRAGMA table_info({table_name})")).fetchall()}
+        for col_name, ddl in migrations:
+            if col_name not in cols:
+                db.execute(text(ddl))
+                changed = True
+    if changed:
+        db.commit()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
+        _ensure_anomaly_columns(db)
         seed_reference_data(db)
         seed_baseline_observations(db)
     finally:
@@ -393,8 +430,8 @@ def get_dashboard_timeseries(
 
 # ==================== PAGE 2: ETL & AUTO QC ====================
 
-@app.post("/api/etl/upload")
-async def upload_etl_files(
+@app.post("/api/etl/inspect")
+async def inspect_etl_files(
     files: List[UploadFile] = File(...),
     current_user: User = Depends(require_roles("staf_qc")),
     db: Session = Depends(get_db),
@@ -402,11 +439,48 @@ async def upload_etl_files(
     if not files:
         raise HTTPException(status_code=400, detail="Pilih minimal satu file CSV atau Excel.")
 
-    results = []
+    inspections = []
     for f in files:
         content = await f.read()
         try:
-            summary = await run_in_threadpool(process_etl_upload, db, content, f.filename or "upload.csv", current_user)
+            info = await run_in_threadpool(inspect_etl_file, db, content, f.filename or "upload.csv")
+            inspections.append(info)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Gagal membaca struktur '{f.filename}': {exc}") from exc
+
+    return {"files": inspections}
+
+
+@app.post("/api/etl/upload")
+async def upload_etl_files(
+    files: List[UploadFile] = File(...),
+    station_overrides: Optional[str] = Form(default=None),
+    current_user: User = Depends(require_roles("staf_qc")),
+    db: Session = Depends(get_db),
+):
+    if not files:
+        raise HTTPException(status_code=400, detail="Pilih minimal satu file CSV atau Excel.")
+
+    overrides_map = {}
+    if station_overrides:
+        try:
+            parsed = json.loads(station_overrides)
+            if isinstance(parsed, dict):
+                overrides_map = parsed
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Format station_overrides tidak valid.") from exc
+
+    results = []
+    for f in files:
+        content = await f.read()
+        fname = f.filename or "upload.csv"
+        manual_station = overrides_map.get(fname)
+        try:
+            summary = await run_in_threadpool(
+                process_etl_upload, db, content, fname, current_user, manual_station
+            )
             results.append(summary)
         except ValueError as exc:
             db.rollback()
@@ -513,6 +587,13 @@ def _serialize_case(case: AnomalyCase, now: datetime) -> dict:
         "sop_code": case.sop_code,
         "status": case.status,
         "resolution_notes": case.resolution_notes,
+        "cause_category": case.cause_category,
+        "investigation_checklist": json.loads(case.investigation_checklist) if case.investigation_checklist else None,
+        "analyst_decision": case.analyst_decision,
+        "corrected_value": case.corrected_value,
+        "decision_reason": case.decision_reason,
+        "decided_by": case.decided_by,
+        "decided_at": case.decided_at.isoformat() if case.decided_at else None,
         "sla_due_at": case.sla_due_at.isoformat(),
         "is_escalated": case.is_escalated,
         "is_overdue": overdue,
@@ -600,6 +681,9 @@ def get_anomaly_detail(
     data["unit"] = obs.unit if obs else ""
     data["interval_type"] = obs.interval_type if obs else "1h"
     data["numeric_value"] = obs.numeric_value if obs else None
+    data["processed_value"] = obs.processed_value if obs else None
+    data["processed_status"] = (obs.processed_status or obs.qc_status) if obs else None
+    data["suggested_interpolation"] = _compute_interpolated_value(db, obs) if obs else None
     data["raci"] = {
         "responsible": raci.responsible_role if raci else case.responsible_unit,
         "accountable": raci.accountable_role if raci else case.data_owner,
@@ -686,6 +770,447 @@ def update_anomaly_status(
     )
     db.commit()
     return _serialize_case(case, now)
+
+
+def _compute_interpolated_value(db: Session, obs: ObservationRecord) -> Optional[float]:
+    if not obs:
+        return None
+    prev_obs = (
+        db.query(ObservationRecord)
+        .filter(
+            ObservationRecord.station_code == obs.station_code,
+            ObservationRecord.parameter_code == obs.parameter_code,
+            ObservationRecord.observed_at < obs.observed_at,
+            ObservationRecord.numeric_value.isnot(None),
+            or_(ObservationRecord.processed_status == "Valid", and_(ObservationRecord.processed_status.is_(None), ObservationRecord.qc_status == "Valid")),
+        )
+        .order_by(ObservationRecord.observed_at.desc())
+        .first()
+    )
+    next_obs = (
+        db.query(ObservationRecord)
+        .filter(
+            ObservationRecord.station_code == obs.station_code,
+            ObservationRecord.parameter_code == obs.parameter_code,
+            ObservationRecord.observed_at > obs.observed_at,
+            ObservationRecord.numeric_value.isnot(None),
+            or_(ObservationRecord.processed_status == "Valid", and_(ObservationRecord.processed_status.is_(None), ObservationRecord.qc_status == "Valid")),
+        )
+        .order_by(ObservationRecord.observed_at.asc())
+        .first()
+    )
+    if prev_obs and next_obs:
+        total_sec = (next_obs.observed_at - prev_obs.observed_at).total_seconds()
+        if total_sec > 0:
+            ratio = (obs.observed_at - prev_obs.observed_at).total_seconds() / total_sec
+            val = prev_obs.numeric_value + ratio * (next_obs.numeric_value - prev_obs.numeric_value)
+            return round(val, 2)
+    if prev_obs:
+        return round(prev_obs.numeric_value, 2)
+    if next_obs:
+        return round(next_obs.numeric_value, 2)
+    return None
+
+
+def _apply_investigation_decision(
+    db: Session,
+    case: AnomalyCase,
+    cause_category: str,
+    checklist: dict,
+    analyst_decision: str,
+    corrected_value: Optional[float],
+    decision_reason: str,
+    current_user: User,
+    now: datetime,
+):
+    obs = db.query(ObservationRecord).filter(ObservationRecord.id == case.observation_id).first()
+    prev_status = case.status
+    reason = decision_reason.strip()
+
+    final_val = corrected_value
+    if analyst_decision == "Interpolasi" and final_val is None:
+        final_val = _compute_interpolated_value(db, obs)
+        if final_val is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Tidak ada data valid sebelum/sesudah untuk menginterpolasi kasus {case.case_code}.",
+            )
+
+    case.cause_category = cause_category
+    case.investigation_checklist = json.dumps(checklist)
+    case.analyst_decision = analyst_decision
+    case.corrected_value = final_val if analyst_decision in ("Koreksi", "Interpolasi") else None
+    case.decision_reason = reason
+    case.decided_by = current_user.full_name
+    case.decided_at = now
+    case.resolution_notes = f"[{cause_category} · {analyst_decision}] {reason}"
+    case.updated_at = now
+
+    # Two-Layer Data: NEVER overwrite Raw Data (raw_value, numeric_value, qc_status); write to Processed Data columns
+    if obs:
+        obs.action_taken = analyst_decision
+        obs.action_reason = reason
+        obs.processed_by = current_user.full_name
+        obs.processed_at = now
+        if analyst_decision == "Pertahankan":
+            obs.processed_value = obs.numeric_value
+            obs.processed_status = "Valid"
+        elif analyst_decision == "Tandai Suspect":
+            obs.processed_value = obs.numeric_value
+            obs.processed_status = "Warning/Suspect"
+        elif analyst_decision in ("Koreksi", "Interpolasi"):
+            obs.processed_value = final_val
+            obs.processed_status = "Valid"
+        elif analyst_decision == "Biarkan Kosong":
+            obs.processed_value = None
+            obs.processed_status = "Critical/Missing"
+
+    if checklist.get("needs_observer_confirmation") or analyst_decision == "Tandai Suspect":
+        case.status = "In Progress"
+    else:
+        case.status = "Verified" if current_user.role == "staf_qc" else "Resolved"
+        if case.resolved_at is None:
+            case.resolved_at = now
+
+    audit_note = (
+        f"Investigasi [{cause_category}] -> Keputusan: {analyst_decision}"
+        + (f" (Nilai processed: {final_val})" if analyst_decision in ("Koreksi", "Interpolasi") else "")
+        + f" | Alasan: {reason}"
+    )
+    db.add(
+        AuditTrail(
+            audit_code=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            case_id=case.id,
+            case_code=case.case_code,
+            event_time=now,
+            actor_username=current_user.username,
+            actor_name=current_user.full_name,
+            actor_role=current_user.role,
+            action_type="ANALYST_DECISION",
+            previous_status=prev_status,
+            new_status=case.status,
+            assigned_pic=case.assigned_pic_name,
+            notes=audit_note,
+        )
+    )
+
+
+@app.post("/api/anomalies/bulk-investigate")
+def bulk_investigate_anomalies(
+    payload: BulkInvestigationRequest,
+    current_user: User = Depends(require_roles("staf_qc", "teknisi")),
+    db: Session = Depends(get_db),
+):
+    """Bulk Action: menerapkan tindakan massal yang aman (Tugaskan PIC, Tandai Suspect, Pertahankan, Biarkan Kosong). Koreksi & Interpolasi tetap individual."""
+    valid_causes = {"Faktor Alam", "Faktor Teknis", "Masalah Data", "Belum Diketahui"}
+    if payload.cause_category not in valid_causes:
+        raise HTTPException(status_code=400, detail=f"Kategori penyebab tidak valid: {payload.cause_category}")
+
+    valid_decisions = {"Pertahankan", "Tandai Suspect", "Biarkan Kosong", "Tugaskan PIC"}
+    if payload.analyst_decision not in valid_decisions:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Keputusan '{payload.analyst_decision}' tidak diizinkan untuk Bulk Action. Koreksi & Interpolasi harus dilakukan secara individual.",
+        )
+
+    if payload.select_all_filtered:
+        q = db.query(AnomalyCase)
+        if payload.filter_station and payload.filter_station != "ALL":
+            q = q.filter(AnomalyCase.station_code == payload.filter_station)
+        if payload.filter_parameter and payload.filter_parameter != "ALL":
+            q = q.filter(AnomalyCase.parameter_code == payload.filter_parameter)
+        if payload.filter_severity and payload.filter_severity != "ALL":
+            q = q.filter(AnomalyCase.severity == payload.filter_severity)
+        if payload.filter_status and payload.filter_status != "ALL":
+            q = q.filter(AnomalyCase.status == payload.filter_status)
+        if payload.filter_search:
+            like = f"%{payload.filter_search.strip()}%"
+            q = q.filter(
+                or_(
+                    AnomalyCase.case_code.ilike(like),
+                    AnomalyCase.station_name.ilike(like),
+                    AnomalyCase.parameter_name.ilike(like),
+                    AnomalyCase.assigned_pic_name.ilike(like),
+                )
+            )
+        cases = q.all()
+    elif payload.case_ids:
+        cases = db.query(AnomalyCase).filter(AnomalyCase.id.in_(payload.case_ids)).all()
+    else:
+        raise HTTPException(status_code=400, detail="Pilih minimal satu kasus atau gunakan 'Pilih semua hasil filter'.")
+
+    if not cases:
+        raise HTTPException(status_code=404, detail="Tidak ada kasus anomali yang ditemukan.")
+
+    now = utcnow()
+    reason = payload.decision_reason.strip()
+    checklist = {
+        "meteorological_context": payload.cause_category == "Faktor Alam",
+        "technical_or_external": payload.cause_category == "Faktor Teknis",
+        "needs_observer_confirmation": payload.analyst_decision in ("Tandai Suspect", "Tugaskan PIC"),
+    }
+    updated = []
+    skipped_verified = 0
+    for case in cases:
+        if case.status == "Verified" and payload.analyst_decision != "Tandai Suspect":
+            skipped_verified += 1
+            continue
+        if payload.analyst_decision == "Tugaskan PIC":
+            prev_status = case.status
+            case.cause_category = payload.cause_category
+            case.status = "In Progress"
+            case.resolution_notes = f"[Penugasan PIC · {payload.cause_category}] {reason}"
+            case.updated_at = now
+            db.add(
+                AuditTrail(
+                    audit_code=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+                    case_id=case.id,
+                    case_code=case.case_code,
+                    event_time=now,
+                    actor_username=current_user.username,
+                    actor_name=current_user.full_name,
+                    actor_role=current_user.role,
+                    action_type="BULK_ASSIGN_PIC",
+                    previous_status=prev_status,
+                    new_status="In Progress",
+                    assigned_pic=case.assigned_pic_name,
+                    notes=f"Penugasan massal ke PIC ({case.assigned_pic_name}) [{payload.cause_category}]: {reason}",
+                )
+            )
+            updated.append(_serialize_case(case, now))
+        else:
+            _apply_investigation_decision(
+                db,
+                case,
+                payload.cause_category,
+                checklist,
+                payload.analyst_decision,
+                None,
+                reason,
+                current_user,
+                now,
+            )
+            updated.append(_serialize_case(case, now))
+
+    db.commit()
+    return {
+        "updated_count": len(updated),
+        "skipped_count": skipped_verified,
+        "cases": updated,
+    }
+
+
+@app.post("/api/anomalies/{case_id}/investigate")
+def investigate_anomaly_case(
+    case_id: int,
+    payload: AnomalyInvestigationRequest,
+    current_user: User = Depends(require_roles("staf_qc", "teknisi")),
+    db: Session = Depends(get_db),
+):
+    """Pusat investigasi anomali: klasifikasi penyebab, checklist konteks, keputusan analis, dan catatan alasan ke Audit Trail."""
+    case = db.query(AnomalyCase).filter(AnomalyCase.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Kasus anomali tidak ditemukan.")
+
+    valid_causes = {"Faktor Alam", "Faktor Teknis", "Masalah Data", "Belum Diketahui"}
+    if payload.cause_category not in valid_causes:
+        raise HTTPException(status_code=400, detail=f"Kategori penyebab tidak valid: {payload.cause_category}")
+
+    valid_decisions = {"Pertahankan", "Tandai Suspect", "Koreksi", "Interpolasi", "Biarkan Kosong"}
+    if payload.analyst_decision not in valid_decisions:
+        raise HTTPException(status_code=400, detail=f"Keputusan analis tidak valid: {payload.analyst_decision}")
+
+    if payload.analyst_decision == "Koreksi" and payload.corrected_value is None:
+        raise HTTPException(status_code=400, detail="Masukkan nilai koreksi jika memilih keputusan 'Koreksi'.")
+
+    now = utcnow()
+    checklist = {
+        "meteorological_context": payload.meteorological_context,
+        "technical_or_external": payload.technical_or_external,
+        "needs_observer_confirmation": payload.needs_observer_confirmation,
+    }
+    _apply_investigation_decision(
+        db,
+        case,
+        payload.cause_category,
+        checklist,
+        payload.analyst_decision,
+        payload.corrected_value,
+        payload.decision_reason,
+        current_user,
+        now,
+    )
+    db.commit()
+    return _serialize_case(case, now)
+
+
+def _query_qc_records(
+    db: Session,
+    station_code: Optional[str],
+    parameter_code: Optional[str],
+    qc_status: Optional[str],
+    start_date: Optional[str],
+    end_date: Optional[str],
+    limit: int,
+):
+    q = db.query(ObservationRecord)
+    if station_code and station_code != "ALL":
+        q = q.filter(ObservationRecord.station_code == station_code)
+    if parameter_code and parameter_code != "ALL":
+        q = q.filter(ObservationRecord.parameter_code == parameter_code)
+    if qc_status and qc_status != "ALL":
+        if qc_status == "CORRECTED":
+            q = q.filter(ObservationRecord.action_taken == "Koreksi")
+        elif qc_status == "INTERPOLATED":
+            q = q.filter(ObservationRecord.action_taken == "Interpolasi")
+        elif qc_status == "PROCESSED":
+            q = q.filter(ObservationRecord.action_taken.in_(["Koreksi", "Interpolasi"]))
+        else:
+            effective_status = func.coalesce(ObservationRecord.processed_status, ObservationRecord.qc_status)
+            q = q.filter(effective_status == qc_status)
+    if start_date:
+        try:
+            dt_start = datetime.strptime(start_date, "%Y-%m-%d")
+            q = q.filter(ObservationRecord.observed_at >= dt_start)
+        except ValueError:
+            pass
+    if end_date:
+        try:
+            dt_end = datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)
+            q = q.filter(ObservationRecord.observed_at < dt_end)
+        except ValueError:
+            pass
+    return q.order_by(ObservationRecord.observed_at.desc(), ObservationRecord.id.desc()).limit(limit).all()
+
+
+@app.get("/api/qc-data")
+def list_qc_dataset(
+    station_code: Optional[str] = Query(default=None),
+    parameter_code: Optional[str] = Query(default=None),
+    qc_status: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=2000),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Dataset Hasil QC: menampilkan lapisan Raw Data & Processed Data beserta status QC dan riwayat tindakan."""
+    rows = _query_qc_records(db, station_code, parameter_code, qc_status, start_date, end_date, limit)
+    return [
+        {
+            "id": r.id,
+            "observed_at": r.observed_at.isoformat(),
+            "interval_type": r.interval_type,
+            "station_code": r.station_code,
+            "station_name": r.station_name,
+            "parameter_code": r.parameter_code,
+            "parameter_name": r.parameter_name,
+            "unit": r.unit,
+            "raw_value": r.raw_value,
+            "raw_numeric_value": r.numeric_value,
+            "initial_qc_status": r.qc_status,
+            "qc_rule_triggered": r.qc_rule_triggered,
+            "processed_value": r.processed_value if r.action_taken is not None else r.numeric_value,
+            "effective_qc_status": r.processed_status or r.qc_status,
+            "action_taken": r.action_taken,
+            "action_reason": r.action_reason,
+            "processed_by": r.processed_by,
+            "processed_at": r.processed_at.isoformat() if r.processed_at else None,
+        }
+        for r in rows
+    ]
+
+
+@app.get("/api/qc-data/export")
+def export_qc_dataset(
+    format: str = Query(default="csv"),
+    export_scope: str = Query(default="all"),  # all | valid | processed
+    station_code: Optional[str] = Query(default=None),
+    parameter_code: Optional[str] = Query(default=None),
+    qc_status: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Export Dataset Hasil QC (seluruh data + flag, hanya Valid, atau hasil koreksi/interpolasi dengan penanda pemrosesan)."""
+    effective_filter = qc_status
+    if export_scope == "valid":
+        effective_filter = "Valid"
+    elif export_scope == "processed":
+        effective_filter = "PROCESSED"
+
+    rows = _query_qc_records(db, station_code, parameter_code, effective_filter, start_date, end_date, 5000)
+    headers = [
+        "Waktu Observasi",
+        "Interval",
+        "Kode Stasiun",
+        "Nama Stasiun",
+        "Parameter",
+        "Satuan",
+        "Raw Value (Asli)",
+        "Status QC Awal",
+        "Aturan QC Terpicu",
+        "Processed Value (Hasil Cleaning)",
+        "Status QC Akhir",
+        "Penanda Pemrosesan",
+        "Jenis Tindakan",
+        "Alasan Tindakan",
+        "Analis",
+        "Waktu Diproses",
+    ]
+    table_rows = [
+        [
+            r.observed_at.strftime("%Y-%m-%d %H:%M:%S"),
+            r.interval_type,
+            r.station_code,
+            r.station_name,
+            r.parameter_name,
+            r.unit,
+            r.raw_value if r.raw_value is not None else "",
+            r.qc_status,
+            r.qc_rule_triggered or "",
+            (
+                ""
+                if (r.action_taken == "Biarkan Kosong")
+                else (r.processed_value if r.action_taken is not None else (r.numeric_value if r.numeric_value is not None else ""))
+            ),
+            r.processed_status or r.qc_status,
+            "Hasil Pemrosesan Analis" if r.action_taken in ("Koreksi", "Interpolasi") else ("Dikosongkan Analis" if r.action_taken == "Biarkan Kosong" else "Data Asli"),
+            r.action_taken or "-",
+            r.action_reason or "",
+            r.processed_by or "",
+            r.processed_at.strftime("%Y-%m-%d %H:%M:%S") if r.processed_at else "",
+        ]
+        for r in rows
+    ]
+
+    if format.lower() == "xlsx":
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Hasil_QC_BMKG"
+        ws.append(headers)
+        for tr in table_rows:
+            ws.append(tr)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="hasil_qc_bmkg.xlsx"'},
+        )
+
+    sio = io.StringIO()
+    writer = csv.writer(sio)
+    writer.writerow(headers)
+    writer.writerows(table_rows)
+    return Response(
+        content=sio.getvalue().encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="hasil_qc_bmkg.csv"'},
+    )
 
 
 @app.post("/api/anomalies/{case_id}/return-to-datin")

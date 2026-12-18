@@ -202,5 +202,107 @@ def test_end_to_end_bmkg_interview_workflow(client: TestClient):
     assert dash_big.status_code == 200
     assert dash_big.json()["kpis"]["total_observations"] >= 10360
 
+    # Step 8: ETL file without station column requires inspect + manual station confirmation
+    no_st_csv = "waktu_obs,temp_c,wind_ms\n2026-11-26 01:00:00,29.1,4.0\n2026-11-26 02:00:00,45.0,4.2\n".encode("utf-8")
+    r_insp = client.post(
+        "/api/etl/inspect",
+        headers=datin_headers,
+        files={"files": ("no_station_tanjung_perak.csv", no_st_csv, "text/csv")},
+    )
+    assert r_insp.status_code == 200, r_insp.text
+    insp_file = r_insp.json()["files"][0]
+    assert insp_file["needs_station_selection"] is True
+    assert insp_file["total_rows"] == 2
+
+    r_no_override = client.post(
+        "/api/etl/upload",
+        headers=datin_headers,
+        files={"files": ("no_station_tanjung_perak.csv", no_st_csv, "text/csv")},
+    )
+    assert r_no_override.status_code == 400
+
+    r_with_override = client.post(
+        "/api/etl/upload",
+        headers=datin_headers,
+        files={"files": ("no_station_tanjung_perak.csv", no_st_csv, "text/csv")},
+        data={"station_overrides": '{"no_station_tanjung_perak.csv": "AWS-TPRK"}'},
+    )
+    assert r_with_override.status_code == 200, r_with_override.text
+    assert r_with_override.json()["batches"][0]["stations_detected"] == ["AWS-TPRK"]
+
+    # Step 9: Anomaly investigation & analyst decision (cause classification + reason -> Audit Trail)
+    open_after = client.get("/api/anomalies?status=Open", headers=datin_headers).json()
+    assert len(open_after) > 0
+    inv_case = open_after[0]
+    r_inv = client.post(
+        f"/api/anomalies/{inv_case['id']}/investigate",
+        headers=datin_headers,
+        json={
+            "cause_category": "Faktor Teknis",
+            "meteorological_context": False,
+            "technical_or_external": True,
+            "needs_observer_confirmation": False,
+            "analyst_decision": "Koreksi",
+            "corrected_value": 29.5,
+            "decision_reason": "Kapal besar bersandar dekat sensor menyebabkan lonjakan sesaat.",
+        },
+    )
+    assert r_inv.status_code == 200, r_inv.text
+    inv_res = r_inv.json()
+    assert inv_res["cause_category"] == "Faktor Teknis"
+    assert inv_res["analyst_decision"] == "Koreksi"
+    assert inv_res["corrected_value"] == 29.5
+    assert inv_res["status"] == "Verified"
+
+    inv_logs = client.get(f"/api/governance/audit-trail?case_code={inv_case['case_code']}", headers=mgr_headers).json()
+    assert any(l["action_type"] == "ANALYST_DECISION" for l in inv_logs)
+
+    # Step 10: Two-layer Raw vs Processed data + Data Hasil QC & Export (CSV/XLSX) + Bulk Action
+    qc_rows = client.get(f"/api/qc-data?station_code={inv_case['station_code']}", headers=datin_headers).json()
+    assert len(qc_rows) > 0
+    corrected_row = next((r for r in qc_rows if r["action_taken"] == "Koreksi"), None)
+    assert corrected_row is not None
+    assert corrected_row["processed_value"] == 29.5
+    assert corrected_row["effective_qc_status"] == "Valid"
+    # Raw Data layer remains untouched
+    assert corrected_row["raw_value"] == inv_case["raw_value"]
+
+    r_csv = client.get("/api/qc-data/export?format=csv", headers=datin_headers)
+    assert r_csv.status_code == 200
+    assert "Raw Value (Asli)" in r_csv.text
+
+    r_xlsx_exp = client.get("/api/qc-data/export?format=xlsx&export_scope=processed", headers=datin_headers)
+    assert r_xlsx_exp.status_code == 200
+    assert len(r_xlsx_exp.content) > 100
+
+    # Bulk Action must reject mass Interpolasi (must be individual)
+    rem_open = client.get("/api/anomalies?status=Open", headers=datin_headers).json()
+    if len(rem_open) >= 2:
+        bulk_ids = [rem_open[0]["id"], rem_open[1]["id"]]
+        r_bulk_bad = client.post(
+            "/api/anomalies/bulk-investigate",
+            headers=datin_headers,
+            json={
+                "case_ids": bulk_ids,
+                "cause_category": "Faktor Alam",
+                "analyst_decision": "Interpolasi",
+                "decision_reason": "Coba interpolasi massal.",
+            },
+        )
+        assert r_bulk_bad.status_code == 400
+
+        r_bulk = client.post(
+            "/api/anomalies/bulk-investigate",
+            headers=datin_headers,
+            json={
+                "case_ids": bulk_ids,
+                "cause_category": "Faktor Teknis",
+                "analyst_decision": "Tugaskan PIC",
+                "decision_reason": "Tugaskan ke Observer untuk pengecekan sensor lapangan.",
+            },
+        )
+        assert r_bulk.status_code == 200, r_bulk.text
+        assert r_bulk.json()["updated_count"] == 2
+
     # Reset back to clean 24h baseline
     client.post("/api/etl/reset-demo", headers=datin_headers)

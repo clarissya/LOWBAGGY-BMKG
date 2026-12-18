@@ -8,6 +8,7 @@ const state = {
   barChart: null,
   pieChart: null,
   trendChart: null,
+  contextChart: null,
   currentCaseId: null,
 };
 
@@ -29,7 +30,11 @@ const PAGE_TITLES = {
   ],
   anomalies: [
     "Monitoring Anomali & Tindak Lanjut",
-    "Pelacakan suspect, penugasan RACI otomatis, rancangan SOP & pengembalian Forecaster",
+    "Pelacakan suspect, investigasi penyebab, bulk action, penugasan RACI & pengembalian Forecaster",
+  ],
+  qcdata: [
+    "Data Hasil QC & Export Dataset",
+    "Perbandingan lapisan Raw Data vs Processed Data hasil cleaning & export CSV/Excel",
   ],
   governance: [
     "Modul Tata Kelola & Jejak Audit",
@@ -211,8 +216,10 @@ async function loadFilterOptions() {
 
   populateSelect("dash-station", meta.stations, "station_code", "station_name", "Semua Stasiun");
   populateSelect("anom-station", meta.stations, "station_code", "station_name", "Semua Stasiun");
+  populateSelect("qcdata-station", meta.stations, "station_code", "station_name", "Semua Stasiun");
   populateSelect("dash-param", meta.parameters, "parameter_code", "display_name", "Semua Parameter");
   populateSelect("anom-param", meta.parameters, "parameter_code", "display_name", "Semua Parameter");
+  populateSelect("qcdata-param", meta.parameters, "parameter_code", "display_name", "Semua Parameter");
 
   populateSelect("trend-station", meta.stations, "station_code", "station_name", null);
   populateSelect("trend-param", meta.parameters, "parameter_code", "display_name", null);
@@ -241,6 +248,7 @@ function switchPage(pageName) {
   }
   if (pageName === "etl") loadEtlPage();
   if (pageName === "anomalies") loadAnomalies();
+  if (pageName === "qcdata") loadQcDataPage();
   if (pageName === "governance") loadGovernancePage();
 }
 
@@ -582,6 +590,15 @@ function statusBadge(status) {
   return `<span class="badge badge-success">Verified</span>`;
 }
 
+function updateBulkBar() {
+  const checked = document.querySelectorAll(".anom-row-check:checked");
+  const bar = document.getElementById("bulk-action-bar");
+  const cnt = document.getElementById("bulk-selected-count");
+  const canBulk = state.user && (state.user.role === "staf_qc" || state.user.role === "teknisi");
+  if (cnt) cnt.textContent = String(checked.length);
+  if (bar) bar.classList.toggle("hidden", !canBulk || checked.length === 0);
+}
+
 async function loadAnomalies() {
   const params = new URLSearchParams();
   const st = document.getElementById("anom-station").value;
@@ -600,8 +617,12 @@ async function loadAnomalies() {
 
   const cases = await apiFetch(`/api/anomalies?${params.toString()}`);
   const tbody = document.getElementById("anomalies-tbody");
+  const selAll = document.getElementById("anom-select-all");
+  if (selAll) selAll.checked = false;
+
   if (!cases.length) {
-    tbody.innerHTML = `<tr><td colspan="10" class="muted">Tidak ada kasus anomali yang cocok dengan filter.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="11" class="muted">Tidak ada kasus anomali yang cocok dengan filter.</td></tr>`;
+    updateBulkBar();
     return;
   }
 
@@ -619,6 +640,7 @@ async function loadAnomalies() {
         : "";
       return `
       <tr class="clickable-row ${rowCls}" data-case-id="${c.id}">
+        <td class="anom-check-cell"><input type="checkbox" class="anom-row-check" value="${c.id}" /></td>
         <td><strong>${escapeHtml(c.case_code)}</strong></td>
         <td>${fmtDateTime(c.observed_at)}</td>
         <td>${escapeHtml(c.station_code)}<br><span class="muted small">${escapeHtml(c.station_name)}</span></td>
@@ -633,9 +655,18 @@ async function loadAnomalies() {
     })
     .join("");
 
-  tbody.querySelectorAll("tr.clickable-row").forEach((tr) => {
-    tr.addEventListener("click", () => openCaseModal(Number(tr.dataset.caseId)));
+  tbody.querySelectorAll(".anom-row-check").forEach((cb) => {
+    cb.addEventListener("click", (e) => e.stopPropagation());
+    cb.addEventListener("change", updateBulkBar);
   });
+
+  tbody.querySelectorAll("tr.clickable-row").forEach((tr) => {
+    tr.addEventListener("click", (e) => {
+      if (e.target.closest(".anom-check-cell")) return;
+      openCaseModal(Number(tr.dataset.caseId));
+    });
+  });
+  updateBulkBar();
 }
 
 async function openCaseModal(caseId) {
@@ -659,9 +690,53 @@ async function openCaseModal(caseId) {
     <div class="raci-row"><span class="raci-letter">I</span><div><strong>Informed:</strong><br>${escapeHtml(detail.raci.informed)}</div></div>
   `;
 
-  // Nearby tendency strip
-  const nearbyStrip = document.getElementById("modal-nearby-strip");
+  // Nearby tendency chart + strip
   const nearPts = detail.nearby_timeseries || [];
+  const ctxCanvas = document.getElementById("modal-context-chart");
+  if (ctxCanvas) {
+    if (state.contextChart) {
+      state.contextChart.destroy();
+      state.contextChart = null;
+    }
+    const labels = nearPts.map((n) => fmtShortTime(n.observed_at));
+    const vals = nearPts.map((n) => (n.numeric_value !== null && n.numeric_value !== undefined ? n.numeric_value : null));
+    const ptColors = nearPts.map((n) => (n.is_current ? "#dc2626" : n.qc_status !== "Valid" ? "#d97706" : "#2563eb"));
+    const ptRadii = nearPts.map((n) => (n.is_current ? 6 : 3.5));
+
+    state.contextChart = new Chart(ctxCanvas, {
+      type: "line",
+      data: {
+        labels,
+        datasets: [
+          {
+            label: `${detail.parameter_name} (${detail.unit || ""})`,
+            data: vals,
+            borderColor: "#2563eb",
+            backgroundColor: "rgba(37, 99, 235, 0.08)",
+            borderWidth: 2,
+            tension: 0.2,
+            spanGaps: false,
+            pointBackgroundColor: ptColors,
+            pointBorderColor: ptColors,
+            pointRadius: ptRadii,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+        },
+        scales: {
+          x: { ticks: { maxRotation: 0, autoSkip: true, font: { size: 11 } } },
+          y: { ticks: { font: { size: 11 } } },
+        },
+      },
+    });
+  }
+
+  const nearbyStrip = document.getElementById("modal-nearby-strip");
   nearbyStrip.innerHTML = nearPts.length
     ? nearPts
         .map((n) => {
@@ -671,7 +746,77 @@ async function openCaseModal(caseId) {
         .join("")
     : `<span class="muted small">Tidak ada histori waktu berdekatan.</span>`;
 
-  document.getElementById("modal-sop-title").textContent = `3. Rancangan SOP (${detail.sop.sop_code}): ${detail.sop.title}`;
+  // Populate "Mengapa data ini ditandai?"
+  const whyBody = document.getElementById("modal-why-flagged-body");
+  if (whyBody) {
+    const curIdx = nearPts.findIndex((n) => n.is_current);
+    const prevPt = curIdx > 0 ? nearPts[curIdx - 1] : null;
+    const nextPt = curIdx >= 0 && curIdx < nearPts.length - 1 ? nearPts[curIdx + 1] : null;
+    whyBody.innerHTML = `
+      <div style="background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+        <strong>Alasan sistem memberikan flag (${escapeHtml(detail.violation_type)}):</strong>
+        <div class="small" style="margin-top:4px;">${escapeHtml(detail.diagnostic_message)}</div>
+      </div>
+      <div class="small">
+        <strong>Konteks pemeriksaan:</strong>
+        <ul style="margin:4px 0 0 18px;padding:0;line-height:1.5;">
+          <li>Nilai pengamatan sebelumnya: <strong>${prevPt ? `${escapeHtml(prevPt.raw_value)} ${escapeHtml(detail.unit)} (${fmtShortTime(prevPt.observed_at)})` : "Tidak tersedia"}</strong></li>
+          <li>Nilai pengamatan berikutnya: <strong>${nextPt ? `${escapeHtml(nextPt.raw_value)} ${escapeHtml(detail.unit)} (${fmtShortTime(nextPt.observed_at)})` : "Tidak tersedia"}</strong></li>
+          <li>Tren parameter &amp; informasi cuaca pendukung (lihat grafik konteks di bawah).</li>
+          <li>Kemungkinan gangguan sensor atau faktor eksternal (mis. kapal besar di sekitar sensor).</li>
+        </ul>
+      </div>`;
+  }
+
+  // Populate Investigation & Decision panel
+  const role = state.user.role;
+  const canUpdateStatus = role === "staf_qc" || role === "teknisi";
+  const canReturnToDatin = role === "forecaster" || role === "staf_qc";
+  const isReadonlyAll = role === "manajemen";
+
+  const chk = detail.investigation_checklist || {};
+  document.getElementById("inv-chk-meteo").checked = Boolean(chk.meteorological_context);
+  document.getElementById("inv-chk-tech").checked = Boolean(chk.technical_or_external);
+  document.getElementById("inv-chk-obs").checked = Boolean(chk.needs_observer_confirmation);
+
+  document.querySelectorAll('input[name="cause_category"]').forEach((el) => {
+    el.checked = detail.cause_category ? el.value === detail.cause_category : false;
+    el.disabled = !canUpdateStatus;
+  });
+  document.querySelectorAll('input[name="analyst_decision"]').forEach((el) => {
+    el.checked = detail.analyst_decision ? el.value === detail.analyst_decision : false;
+    el.disabled = !canUpdateStatus;
+  });
+  document.getElementById("inv-chk-meteo").disabled = !canUpdateStatus;
+  document.getElementById("inv-chk-tech").disabled = !canUpdateStatus;
+  document.getElementById("inv-chk-obs").disabled = !canUpdateStatus;
+
+  state.currentSuggestedInterp = detail.suggested_interpolation;
+  const corrWrap = document.getElementById("modal-corrected-value-wrap");
+  const corrInput = document.getElementById("modal-corrected-value");
+  document.getElementById("modal-corrected-unit").textContent = detail.unit || "-";
+  corrInput.value = detail.corrected_value !== null && detail.corrected_value !== undefined ? detail.corrected_value : "";
+  corrInput.disabled = !canUpdateStatus;
+  corrWrap.classList.toggle("hidden", !["Koreksi", "Interpolasi"].includes(detail.analyst_decision));
+
+  const reasonInput = document.getElementById("modal-decision-reason");
+  reasonInput.value = detail.decision_reason || "";
+  reasonInput.disabled = !canUpdateStatus;
+  document.getElementById("modal-investigate-save-btn").classList.toggle("hidden", !canUpdateStatus);
+
+  const decBadge = document.getElementById("modal-decision-badge");
+  const decSummary = document.getElementById("modal-decision-summary");
+  if (detail.analyst_decision) {
+    decBadge.textContent = `${detail.cause_category || "-"} · ${detail.analyst_decision}`;
+    decBadge.classList.remove("hidden");
+    decSummary.innerHTML = `<strong>Keputusan Terakhir:</strong> ${escapeHtml(detail.analyst_decision)} (${escapeHtml(detail.cause_category || "-")}) oleh <em>${escapeHtml(detail.decided_by || "-")}</em> pada ${fmtDateTime(detail.decided_at)}.<br><strong>Alasan:</strong> ${escapeHtml(detail.decision_reason || "-")}`;
+    decSummary.classList.remove("hidden");
+  } else {
+    decBadge.classList.add("hidden");
+    decSummary.classList.add("hidden");
+  }
+
+  document.getElementById("modal-sop-title").textContent = `4. Rancangan SOP (${detail.sop.sop_code}): ${detail.sop.title}`;
   document.getElementById("modal-sop-steps").innerHTML = detail.sop.steps
     .map((s) => `<li>${escapeHtml(s.replace(/^\d+\.\s*/, ""))}</li>`)
     .join("");
@@ -691,11 +836,6 @@ async function openCaseModal(caseId) {
   } else {
     slaInfo.innerHTML = `<span class="badge badge-success">Dalam SLA</span> Batas: ${fmtDateTime(detail.sla_due_at)}`;
   }
-
-  const role = state.user.role;
-  const canUpdateStatus = role === "staf_qc" || role === "teknisi";
-  const canReturnToDatin = role === "forecaster" || role === "staf_qc";
-  const isReadonlyAll = role === "manajemen";
 
   document.getElementById("modal-save-btn").classList.toggle("hidden", !canUpdateStatus);
   document.getElementById("modal-escalate-btn").classList.toggle("hidden", !canUpdateStatus);
@@ -904,16 +1044,15 @@ document.addEventListener("DOMContentLoaded", () => {
     setTimeout(updateSelectedLabel, 50);
   });
 
-  document.getElementById("etl-upload-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
+  async function executeEtlUpload(filesList, stationOverrides = null) {
     const errBox = document.getElementById("etl-error-box");
+    const confirmBox = document.getElementById("etl-station-confirm-box");
     errBox.classList.add("hidden");
-    if (!fileInput.files.length) {
-      showToast("Pilih minimal satu file CSV atau Excel terlebih dahulu.", "error");
-      return;
-    }
     const formData = new FormData();
-    Array.from(fileInput.files).forEach((f) => formData.append("files", f));
+    Array.from(filesList).forEach((f) => formData.append("files", f));
+    if (stationOverrides && Object.keys(stationOverrides).length > 0) {
+      formData.append("station_overrides", JSON.stringify(stationOverrides));
+    }
     try {
       setEtlBusy(true, "Mengunggah file ke server...", 0);
       const resp = await uploadFilesWithProgress(formData, (pct, loaded, total) => {
@@ -923,6 +1062,7 @@ document.addEventListener("DOMContentLoaded", () => {
           setEtlBusy(true, "File diterima server! Menjalankan standardisasi & QC WMO-No. 8...", 100);
         }
       });
+      confirmBox.classList.add("hidden");
       renderEtlResult(resp);
       showToast(resp.message, "success");
       fileInput.value = "";
@@ -935,6 +1075,81 @@ document.addEventListener("DOMContentLoaded", () => {
     } finally {
       setEtlBusy(false);
     }
+  }
+
+  document.getElementById("etl-upload-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errBox = document.getElementById("etl-error-box");
+    const confirmBox = document.getElementById("etl-station-confirm-box");
+    errBox.classList.add("hidden");
+    confirmBox.classList.add("hidden");
+    if (!fileInput.files.length) {
+      showToast("Pilih minimal satu file CSV atau Excel terlebih dahulu.", "error");
+      return;
+    }
+
+    const inspectData = new FormData();
+    Array.from(fileInput.files).forEach((f) => inspectData.append("files", f));
+    try {
+      setEtlBusy(true, "Memeriksa struktur & kolom identitas stasiun...", 25);
+      const inspectResp = await apiFetch("/api/etl/inspect", {
+        method: "POST",
+        body: inspectData,
+      });
+      setEtlBusy(false);
+
+      const needConfirm = (inspectResp.files || []).filter((f) => f.needs_station_selection);
+      if (needConfirm.length > 0) {
+        const listEl = document.getElementById("etl-station-confirm-list");
+        listEl.innerHTML = needConfirm
+          .map((f) => {
+            const opts = (f.available_stations || [])
+              .map(
+                (st) =>
+                  `<option value="${escapeHtml(st.station_code)}">${escapeHtml(st.station_code)} — ${escapeHtml(st.station_name)}</option>`
+              )
+              .join("");
+            return `
+            <div class="etl-confirm-row">
+              <div>
+                <strong>${escapeHtml(f.filename)}</strong>
+                <div class="muted small">${f.total_rows} baris · Interval terdeteksi: ${escapeHtml(f.interval_type)}</div>
+              </div>
+              <select class="etl-manual-station-select" data-filename="${escapeHtml(f.filename)}">
+                <option value="">-- Pilih Stasiun Manual --</option>
+                ${opts}
+              </select>
+            </div>`;
+          })
+          .join("");
+        confirmBox.classList.remove("hidden");
+        return;
+      }
+
+      await executeEtlUpload(fileInput.files);
+    } catch (err) {
+      setEtlBusy(false);
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("etl-confirm-upload-btn").addEventListener("click", async () => {
+    const selects = document.querySelectorAll(".etl-manual-station-select");
+    const overrides = {};
+    for (const sel of selects) {
+      if (!sel.value) {
+        showToast(`Pilih stasiun untuk file ${sel.dataset.filename} terlebih dahulu.`, "error");
+        return;
+      }
+      overrides[sel.dataset.filename] = sel.value;
+    }
+    await executeEtlUpload(fileInput.files, overrides);
+  });
+
+  document.getElementById("etl-cancel-confirm-btn").addEventListener("click", () => {
+    document.getElementById("etl-station-confirm-box").classList.add("hidden");
   });
 
   document.getElementById("etl-demo-sample-btn").addEventListener("click", async () => {
@@ -976,12 +1191,113 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("anom-filter-btn").addEventListener("click", loadAnomalies);
   document.getElementById("anom-mine-only").addEventListener("change", loadAnomalies);
 
+  document.getElementById("anom-select-all").addEventListener("change", (e) => {
+    document.querySelectorAll(".anom-row-check").forEach((cb) => {
+      cb.checked = e.target.checked;
+    });
+    if (!e.target.checked) {
+      const selAllFiltered = document.getElementById("bulk-select-all-filtered");
+      if (selAllFiltered) selAllFiltered.checked = false;
+    }
+    updateBulkBar();
+  });
+
+  document.getElementById("bulk-apply-btn").addEventListener("click", async () => {
+    const selectAllFiltered = document.getElementById("bulk-select-all-filtered").checked;
+    const ids = Array.from(document.querySelectorAll(".anom-row-check:checked")).map((cb) => Number(cb.value));
+    if (!selectAllFiltered && !ids.length) {
+      showToast("Pilih minimal satu kasus anomali terlebih dahulu.", "error");
+      return;
+    }
+    const reason = document.getElementById("bulk-reason-input").value.trim();
+    if (reason.length < 3) {
+      showToast("Masukkan alasan bulk action (minimal 3 karakter) untuk Audit Trail.", "error");
+      return;
+    }
+    try {
+      const bodyPayload = {
+        case_ids: selectAllFiltered ? null : ids,
+        select_all_filtered: selectAllFiltered,
+        filter_station: document.getElementById("anom-station").value,
+        filter_parameter: document.getElementById("anom-param").value,
+        filter_severity: document.getElementById("anom-severity").value,
+        filter_status: document.getElementById("anom-status").value,
+        filter_search: document.getElementById("anom-search").value.trim(),
+        cause_category: document.getElementById("bulk-cause-select").value,
+        analyst_decision: document.getElementById("bulk-decision-select").value,
+        decision_reason: reason,
+      };
+      const resp = await apiFetch("/api/anomalies/bulk-investigate", {
+        method: "POST",
+        body: JSON.stringify(bodyPayload),
+      });
+      document.getElementById("bulk-reason-input").value = "";
+      document.getElementById("bulk-select-all-filtered").checked = false;
+      const skipMsg = resp.skipped_count ? ` (${resp.skipped_count} kasus Verified dilewati)` : "";
+      showToast(`${resp.updated_count} kasus diproses${skipMsg} & dicatat ke Audit Trail.`, "success");
+      await Promise.all([loadAnomalies(), loadDashboard(), refreshNotifications()]);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("qcdata-filter-btn").addEventListener("click", loadQcDataPage);
+  document.getElementById("qcdata-export-csv-btn").addEventListener("click", () => exportQcData("csv"));
+  document.getElementById("qcdata-export-xlsx-btn").addEventListener("click", () => exportQcData("xlsx"));
+
   document.getElementById("modal-close-btn").addEventListener("click", () => {
     document.getElementById("case-modal").classList.add("hidden");
   });
   document.getElementById("case-modal").addEventListener("click", (e) => {
     if (e.target.id === "case-modal") {
       document.getElementById("case-modal").classList.add("hidden");
+    }
+  });
+
+  document.querySelectorAll('input[name="analyst_decision"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      const showCorr = (radio.value === "Koreksi" || radio.value === "Interpolasi") && radio.checked;
+      document.getElementById("modal-corrected-value-wrap").classList.toggle("hidden", !showCorr);
+      if (radio.value === "Interpolasi" && radio.checked && state.currentSuggestedInterp !== null && state.currentSuggestedInterp !== undefined) {
+        const corrEl = document.getElementById("modal-corrected-value");
+        if (!corrEl.value) corrEl.value = state.currentSuggestedInterp;
+      }
+    });
+  });
+
+  document.getElementById("modal-investigate-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.currentCaseId) return;
+    const causeEl = document.querySelector('input[name="cause_category"]:checked');
+    const decEl = document.querySelector('input[name="analyst_decision"]:checked');
+    if (!causeEl || !decEl) {
+      showToast("Pilih kemungkinan penyebab dan keputusan analis.", "error");
+      return;
+    }
+    const decVal = decEl.value;
+    const corrRaw = document.getElementById("modal-corrected-value").value.trim();
+    if (decVal === "Koreksi" && corrRaw === "") {
+      showToast("Masukkan nilai koreksi baru terlebih dahulu.", "error");
+      return;
+    }
+    const payload = {
+      cause_category: causeEl.value,
+      meteorological_context: document.getElementById("inv-chk-meteo").checked,
+      technical_or_external: document.getElementById("inv-chk-tech").checked,
+      needs_observer_confirmation: document.getElementById("inv-chk-obs").checked,
+      analyst_decision: decVal,
+      corrected_value: (decVal === "Koreksi" || decVal === "Interpolasi") && corrRaw !== "" ? Number(corrRaw) : null,
+      decision_reason: document.getElementById("modal-decision-reason").value.trim(),
+    };
+    try {
+      await apiFetch(`/api/anomalies/${state.currentCaseId}/investigate`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showToast("Keputusan investigasi & alasan berhasil disimpan ke Audit Trail.", "success");
+      await Promise.all([openCaseModal(state.currentCaseId), loadAnomalies(), loadDashboard(), refreshNotifications()]);
+    } catch (err) {
+      showToast(err.message, "error");
     }
   });
 
@@ -1051,3 +1367,94 @@ document.addEventListener("DOMContentLoaded", () => {
     enterApp();
   }
 });
+
+
+// ==================== PAGE 3B: DATA HASIL QC & EXPORT ====================
+
+function qcStatusBadge(st) {
+  if (st === "Valid") return `<span class="badge badge-success">Valid</span>`;
+  if (st === "Warning/Suspect") return `<span class="badge badge-warning">Warning/Suspect</span>`;
+  return `<span class="badge badge-danger">Critical/Missing</span>`;
+}
+
+function buildQcDataParams() {
+  const params = new URLSearchParams();
+  const st = document.getElementById("qcdata-station").value;
+  const pm = document.getElementById("qcdata-param").value;
+  const qs = document.getElementById("qcdata-status").value;
+  const sDate = document.getElementById("qcdata-start").value;
+  const eDate = document.getElementById("qcdata-end").value;
+  if (st && st !== "ALL") params.set("station_code", st);
+  if (pm && pm !== "ALL") params.set("parameter_code", pm);
+  if (qs && qs !== "ALL") params.set("qc_status", qs);
+  if (sDate) params.set("start_date", sDate);
+  if (eDate) params.set("end_date", eDate);
+  return params;
+}
+
+async function loadQcDataPage() {
+  const params = buildQcDataParams();
+  params.set("limit", "200");
+  const rows = await apiFetch(`/api/qc-data?${params.toString()}`);
+  const tbody = document.getElementById("qcdata-tbody");
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="9" class="muted">Tidak ada data hasil QC yang cocok dengan filter.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows
+    .map((r) => {
+      const procDisplay =
+        r.action_taken === "Biarkan Kosong"
+          ? `<span class="muted">(kosong)</span>`
+          : r.processed_value !== null && r.processed_value !== undefined
+          ? `<code>${escapeHtml(r.processed_value)} ${escapeHtml(r.unit)}</code>`
+          : `<span class="muted">-</span>`;
+      const actionDisplay = r.action_taken
+        ? `<strong>${escapeHtml(r.action_taken)}</strong><div class="muted small">${escapeHtml(r.action_reason || "")}</div>`
+        : `<span class="muted small">Belum ada perubahan</span>`;
+      const analystDisplay = r.processed_by
+        ? `${escapeHtml(r.processed_by)}<div class="muted small">${fmtDateTime(r.processed_at)}</div>`
+        : `<span class="muted">-</span>`;
+      return `
+      <tr>
+        <td>${fmtDateTime(r.observed_at)}<div class="muted small">${escapeHtml(r.interval_type)}</div></td>
+        <td>${escapeHtml(r.station_code)}<div class="muted small">${escapeHtml(r.station_name)}</div></td>
+        <td>${escapeHtml(r.parameter_name)}</td>
+        <td><code>${escapeHtml(r.raw_value)} ${escapeHtml(r.unit)}</code></td>
+        <td>${qcStatusBadge(r.initial_qc_status)}</td>
+        <td>${procDisplay}</td>
+        <td>${qcStatusBadge(r.effective_qc_status)}</td>
+        <td>${actionDisplay}</td>
+        <td>${analystDisplay}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
+async function exportQcData(format) {
+  const params = buildQcDataParams();
+  params.set("format", format);
+  const scopeEl = document.getElementById("qcdata-export-scope");
+  if (scopeEl) params.set("export_scope", scopeEl.value);
+  try {
+    const res = await fetch(`/api/qc-data/export?${params.toString()}`, {
+      headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+    });
+    if (!res.ok) {
+      throw new Error("Gagal mengunduh dataset hasil QC.");
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = format === "xlsx" ? "hasil_qc_bmkg.xlsx" : "hasil_qc_bmkg.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Dataset hasil QC (${format.toUpperCase()}) berhasil diunduh.`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}

@@ -187,11 +187,104 @@ def _find_sop(violation_type: str, param_code: str, sop_rows: List[SopGuide]) ->
     return sop_rows[0]
 
 
+def inspect_etl_file(
+    db: Session,
+    file_bytes: bytes,
+    filename: str,
+) -> dict:
+    df = _read_dataframe(file_bytes, filename)
+    if df.empty:
+        raise ValueError(f"File '{filename}' kosong atau tidak memiliki baris data.")
+
+    dd_list = db.query(DataDictionary).all()
+    stations = db.query(Station).order_by(Station.station_code.asc()).all()
+    stations_by_code = {s.station_code.upper(): s for s in stations}
+    stations_by_name = {s.station_name.lower(): s for s in stations}
+
+    alias_to_dd: Dict[str, DataDictionary] = {}
+    for dd in dd_list:
+        alias_to_dd[dd.parameter_code.lower()] = dd
+        for alias in dd.accepted_aliases.split(","):
+            norm_a = _norm_col(alias)
+            if norm_a:
+                alias_to_dd[norm_a] = dd
+
+    col_map = {_norm_col(c): c for c in df.columns}
+    ts_col = next((col_map[c] for c in col_map if c in TIMESTAMP_ALIASES), None)
+    st_col = next((col_map[c] for c in col_map if c in STATION_ALIASES), None)
+
+    if not ts_col:
+        raise ValueError(
+            f"Kolom timestamp tidak ditemukan di '{filename}'. Gunakan salah satu alias: {', '.join(sorted(TIMESTAMP_ALIASES))}"
+        )
+
+    param_cols: List[Tuple[str, str, DataDictionary]] = []
+    for norm_c, orig_c in col_map.items():
+        if norm_c in alias_to_dd:
+            param_cols.append((norm_c, orig_c, alias_to_dd[norm_c]))
+
+    is_long_format = False
+    if not param_cols and "parameter" in col_map and ("value" in col_map or "nilai" in col_map):
+        is_long_format = True
+
+    if not param_cols and not is_long_format:
+        raise ValueError(
+            f"Tidak ada kolom parameter cuaca yang dikenali di Data Dictionary pada file '{filename}'."
+        )
+
+    sample_ts = []
+    for raw_ts in df[ts_col].tolist()[:200]:
+        parsed = _parse_timestamp(str(raw_ts).strip())
+        if parsed:
+            sample_ts.append(parsed)
+    interval_type = _detect_interval_type(sample_ts)
+
+    detected_stations: List[dict] = []
+    has_station_column = bool(st_col)
+    if st_col:
+        seen_codes = set()
+        for raw_st in df[st_col].dropna().astype(str).tolist():
+            token = raw_st.strip()
+            if not token or token.lower() in MISSING_TOKENS:
+                continue
+            code, name = _resolve_station(token, stations_by_code, stations_by_name)
+            if code not in seen_codes:
+                seen_codes.add(code)
+                detected_stations.append({"station_code": code, "station_name": name})
+            if len(seen_codes) >= 20:
+                break
+        if not detected_stations:
+            has_station_column = False
+
+    detected_params = (
+        [{"parameter_code": dd.parameter_code, "display_name": dd.display_name} for _, _, dd in param_cols]
+        if not is_long_format
+        else [{"parameter_code": "long_format", "display_name": "Format Panjang (parameter + value)"}]
+    )
+
+    return {
+        "filename": filename,
+        "total_rows": int(len(df)),
+        "has_station_column": has_station_column,
+        "needs_station_selection": not has_station_column,
+        "ts_column": ts_col,
+        "station_column": st_col,
+        "interval_type": interval_type,
+        "detected_parameters": detected_params,
+        "detected_stations": detected_stations,
+        "available_stations": [
+            {"station_code": s.station_code, "station_name": s.station_name, "region": s.region}
+            for s in stations
+        ],
+    }
+
+
 def process_etl_upload(
     db: Session,
     file_bytes: bytes,
     filename: str,
     actor: User,
+    manual_station_code: Optional[str] = None,
 ) -> dict:
     df = _read_dataframe(file_bytes, filename)
     if df.empty:
@@ -240,10 +333,35 @@ def process_etl_upload(
     parsed_timestamps = []
     ts_cache: Dict[str, Optional[datetime]] = {}
     station_cache: Dict[str, Tuple[str, str]] = {}
-    fallback_station = filename.split(".")[0].upper()[:16]
+
+    resolved_manual_code: Optional[str] = None
+    if manual_station_code:
+        candidate_code = manual_station_code.strip().upper()
+        if candidate_code not in stations_by_code:
+            raise ValueError(f"Kode stasiun '{manual_station_code}' tidak terdaftar di master stasiun.")
+        resolved_manual_code = candidate_code
 
     ts_values = df[ts_col].tolist()
-    st_values = df[st_col].tolist() if st_col else [fallback_station] * len(ts_values)
+    if st_col:
+        raw_st_list = df[st_col].tolist()
+        has_any_station = any(str(v).strip() and str(v).strip().lower() not in MISSING_TOKENS for v in raw_st_list)
+        if not has_any_station:
+            if not resolved_manual_code:
+                raise ValueError(
+                    f"Kolom stasiun '{st_col}' di '{filename}' kosong seluruhnya. Pilih stasiun secara manual terlebih dahulu."
+                )
+            st_values = [resolved_manual_code] * len(ts_values)
+        else:
+            st_values = [
+                (str(v).strip() if (str(v).strip() and str(v).strip().lower() not in MISSING_TOKENS) else (resolved_manual_code or ""))
+                for v in raw_st_list
+            ]
+    else:
+        if not resolved_manual_code:
+            raise ValueError(
+                f"Kolom identitas stasiun tidak ditemukan di '{filename}'. Pilih stasiun secara manual dan konfirmasi sebelum mengunggah."
+            )
+        st_values = [resolved_manual_code] * len(ts_values)
 
     if is_long_format:
         p_values = df[col_map["parameter"]].tolist()

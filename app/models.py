@@ -126,6 +126,14 @@ class ObservationRecord(Base):
     schema_valid = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
+    # Processed Data layer (never overwrites Raw Data above)
+    processed_value = Column(Float, nullable=True)
+    processed_status = Column(String(32), nullable=True)
+    action_taken = Column(String(48), nullable=True)
+    action_reason = Column(Text, nullable=True)
+    processed_by = Column(String(120), nullable=True)
+    processed_at = Column(DateTime, nullable=True)
+
     anomaly_case = relationship("AnomalyCase", back_populates="observation", uselist=False)
 
 
@@ -154,6 +162,13 @@ class AnomalyCase(Base):
 
     status = Column(String(32), nullable=False, default="Open", index=True)  # Open | In Progress | Resolved | Verified
     resolution_notes = Column(Text, nullable=True)
+    cause_category = Column(String(48), nullable=True)  # Faktor Alam | Faktor Teknis | Masalah Data | Belum Diketahui
+    investigation_checklist = Column(Text, nullable=True)  # JSON checklist flags
+    analyst_decision = Column(String(48), nullable=True)  # Pertahankan | Tandai Suspect | Koreksi | Biarkan Kosong
+    corrected_value = Column(Float, nullable=True)
+    decision_reason = Column(Text, nullable=True)
+    decided_by = Column(String(120), nullable=True)
+    decided_at = Column(DateTime, nullable=True)
     sla_due_at = Column(DateTime, nullable=False)
     is_escalated = Column(Boolean, nullable=False, default=False)
     escalated_at = Column(DateTime, nullable=True)

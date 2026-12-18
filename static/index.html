@@ -121,6 +121,12 @@
           <span>Monitoring Anomali</span>
           <span id="nav-open-badge" class="badge badge-danger hidden">0</span>
         </button>
+        <button class="nav-item" data-page="qcdata">
+          <span class="nav-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/></svg>
+          </span>
+          <span>Data Hasil QC &amp; Export</span>
+        </button>
         <button class="nav-item" data-page="governance">
           <span class="nav-icon">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
@@ -365,6 +371,17 @@
                   <div class="dropzone-text">Pilih atau seret file CSV / Excel ke area ini</div>
                   <div id="etl-selected-files" class="muted small mt-6">Belum ada file dipilih</div>
                 </div>
+                <div id="etl-station-confirm-box" class="alert alert-info hidden mt-12">
+                  <div style="font-weight:700;margin-bottom:6px;">Konfirmasi Pemetaan Stasiun Manual</div>
+                  <p class="small muted" style="margin:0 0 8px 0;">
+                    File berikut tidak memiliki kolom identitas stasiun. Sistem tidak mengasumsikan stasiun dari nama file—pilih stasiun tujuan sebelum melanjutkan QC:
+                  </p>
+                  <div id="etl-station-confirm-list"></div>
+                  <div class="btn-row mt-8">
+                    <button type="button" id="etl-confirm-upload-btn" class="btn btn-primary btn-sm">Konfirmasi &amp; Jalankan QC</button>
+                    <button type="button" id="etl-cancel-confirm-btn" class="btn btn-outline btn-sm">Batal</button>
+                  </div>
+                </div>
                 <div id="etl-progress-box" class="upload-progress hidden mt-12">
                   <div class="upload-progress-head">
                     <span class="spinner"></span>
@@ -483,17 +500,49 @@
             </div>
           </div>
 
+          <div id="bulk-action-bar" class="card hidden" style="border-left:4px solid var(--primary);background:#f8fbff;">
+            <div style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;justify-content:space-between;">
+              <div>
+                <strong>Bulk Action (<span id="bulk-selected-count">0</span> kasus dipilih)</strong>
+                <label class="checkbox-inline" style="margin-left:10px;font-size:12.5px;">
+                  <input type="checkbox" id="bulk-select-all-filtered" />
+                  <span>Pilih semua hasil filter</span>
+                </label>
+                <div id="bulk-preview-summary" class="muted small" style="margin-top:4px;">
+                  Peringatan: Koreksi nilai &amp; interpolasi linear dilakukan secara individual agar tidak mengubah data campuran secara otomatis.
+                </div>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                <select id="bulk-cause-select" style="width:auto;">
+                  <option value="Faktor Alam">Faktor Alam</option>
+                  <option value="Faktor Teknis">Faktor Teknis</option>
+                  <option value="Masalah Data">Masalah Pencatatan/Transmisi</option>
+                  <option value="Belum Diketahui">Belum Diketahui</option>
+                </select>
+                <select id="bulk-decision-select" style="width:auto;">
+                  <option value="Tugaskan PIC">Tugaskan ke Observer / PIC (In Progress)</option>
+                  <option value="Tandai Suspect">Tandai Suspect (Perlu Investigasi)</option>
+                  <option value="Pertahankan">Pertahankan Data (Valid)</option>
+                  <option value="Biarkan Kosong">Biarkan Kosong</option>
+                </select>
+                <input id="bulk-reason-input" type="text" placeholder="Alasan bulk action (wajib)..." style="min-width:220px;" />
+                <button type="button" id="bulk-apply-btn" class="btn btn-primary btn-sm">Konfirmasi &amp; Terapkan</button>
+              </div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-header">
               <div>
                 <h3>Daftar Anomali &amp; Antrian Tindak Lanjut</h3>
-                <span class="muted small">Klik baris mana saja untuk melihat konteks tendensi, penugasan RACI, usulan SOP &amp; tindak lanjut</span>
+                <span class="muted small">Klik baris mana saja untuk melihat konteks tendensi, investigasi penyebab, atau centang untuk Bulk Action</span>
               </div>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
+                    <th style="width:32px;"><input type="checkbox" id="anom-select-all" title="Pilih semua" /></th>
                     <th>Kode Kasus</th>
                     <th>Waktu Observasi</th>
                     <th>Stasiun</th>
@@ -507,6 +556,80 @@
                   </tr>
                 </thead>
                 <tbody id="anomalies-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 3B: DATA HASIL QC & EXPORT -->
+        <section id="page-qcdata" class="page-section hidden">
+          <div class="card filter-card">
+            <div class="filter-row">
+              <div class="form-group">
+                <label for="qcdata-station">Stasiun</label>
+                <select id="qcdata-station"><option value="ALL">Semua Stasiun</option></select>
+              </div>
+              <div class="form-group">
+                <label for="qcdata-param">Parameter</label>
+                <select id="qcdata-param"><option value="ALL">Semua Parameter</option></select>
+              </div>
+              <div class="form-group">
+                <label for="qcdata-status">Filter Dataset</label>
+                <select id="qcdata-status">
+                  <option value="ALL">Semua data hasil QC</option>
+                  <option value="Valid">Data Valid saja</option>
+                  <option value="Warning/Suspect">Data Warning / Suspect</option>
+                  <option value="Critical/Missing">Data Critical / Missing</option>
+                  <option value="CORRECTED">Data yang sudah dikoreksi</option>
+                  <option value="INTERPOLATED">Data hasil interpolasi</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="qcdata-start">Dari Tanggal</label>
+                <input id="qcdata-start" type="date" />
+              </div>
+              <div class="form-group">
+                <label for="qcdata-end">Sampai Tanggal</label>
+                <input id="qcdata-end" type="date" />
+              </div>
+              <div class="filter-btns">
+                <button id="qcdata-filter-btn" class="btn btn-primary">Tampilkan</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Dataset Hasil Pemeriksaan QC (Raw Data vs Processed Data)</h3>
+                <span class="muted small">Data asli hasil impor tetap terjaga di lapisan Raw Data; hasil koreksi/interpolasi analis disimpan di lapisan Processed Data.</span>
+              </div>
+              <div class="btn-row">
+                <select id="qcdata-export-scope" style="width:auto;font-size:12.5px;">
+                  <option value="all">Export: Seluruh Data + Flag QC</option>
+                  <option value="valid">Export: Data Valid Saja</option>
+                  <option value="processed">Export: Hasil Koreksi/Interpolasi (+ Penanda)</option>
+                </select>
+                <button type="button" id="qcdata-export-csv-btn" class="btn btn-outline btn-sm">Export CSV</button>
+                <button type="button" id="qcdata-export-xlsx-btn" class="btn btn-primary btn-sm">Export Excel (.xlsx)</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Waktu</th>
+                    <th>Stasiun</th>
+                    <th>Parameter</th>
+                    <th>Raw Value (Asli)</th>
+                    <th>QC Awal</th>
+                    <th>Processed Value</th>
+                    <th>Status Akhir</th>
+                    <th>Tindakan &amp; Alasan</th>
+                    <th>Analis</th>
+                  </tr>
+                </thead>
+                <tbody id="qcdata-tbody"></tbody>
               </table>
             </div>
           </div>
@@ -632,6 +755,36 @@
 
             <div class="card">
               <div class="card-header">
+                <div>
+                  <h3>Contoh Matriks RACI Aktivitas Operasional (Rancangan Awal)</h3>
+                  <span class="muted small">Catatan: Ini adalah contoh rancangan awal, bukan pembagian tugas resmi BMKG. Susunan final harus dikonfirmasi kepada BMKG.</span>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Aktivitas</th>
+                      <th>Observer</th>
+                      <th>Datin</th>
+                      <th>Forecaster</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>Pemantauan kondisi AWS</td><td><span class="badge badge-blue">R</span></td><td><span class="badge badge-slate">I</span></td><td><span class="badge badge-slate">I</span></td></tr>
+                    <tr><td>Pemeriksaan awal data</td><td><span class="badge badge-blue">R</span></td><td><span class="badge badge-success">A</span></td><td><span class="badge badge-warning">C</span></td></tr>
+                    <tr><td>Deteksi anomali otomatis</td><td><span class="badge badge-slate">I</span></td><td><span class="badge badge-success">A/R</span></td><td><span class="badge badge-slate">I</span></td></tr>
+                    <tr><td>Investigasi data Suspect</td><td><span class="badge badge-blue">R/C</span></td><td><span class="badge badge-success">A/R</span></td><td><span class="badge badge-warning">C</span></td></tr>
+                    <tr><td>Konfirmasi kondisi sensor</td><td><span class="badge badge-blue">R</span></td><td><span class="badge badge-success">A</span></td><td><span class="badge badge-slate">I</span></td></tr>
+                    <tr><td>Keputusan koreksi data</td><td><span class="badge badge-warning">C</span></td><td><span class="badge badge-success">A/R</span></td><td><span class="badge badge-warning">C</span></td></tr>
+                    <tr><td>Pemanfaatan data untuk forecasting</td><td><span class="badge badge-slate">I</span></td><td><span class="badge badge-warning">C</span></td><td><span class="badge badge-blue">R/A</span></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
                 <h3>Rancangan Katalog SOP Penanganan Anomali Observasi (Usulan Blueprint)</h3>
               </div>
               <div id="sop-cards-grid" class="sop-grid"></div>
@@ -666,18 +819,107 @@
           </div>
         </div>
 
-        <div class="panel mt-12">
-          <h4>Konteks Tendensi Nilai Sebelumnya (Cek Lonjakan)</h4>
-          <div id="modal-nearby-strip" class="nearby-strip"></div>
+        <div class="panel mt-12" id="modal-why-flagged-panel">
+          <h4>Mengapa Data Ini Ditandai?</h4>
+          <div id="modal-why-flagged-body"></div>
+          <p class="muted small" style="margin:8px 0 0 0;">
+            <em>Catatan: Sistem hanya mendeteksi dan memberikan rekomendasi; analis tetap menentukan apakah data dipertahankan, dikoreksi, diinterpolasi, atau dibiarkan kosong.</em>
+          </p>
         </div>
 
         <div class="panel mt-12">
-          <h4 id="modal-sop-title">3. Rancangan Panduan SOP Penanganan</h4>
+          <h4>Grafik Konteks Pengamatan (Sebelum &amp; Sesudah Anomali)</h4>
+          <p class="muted small" style="margin:0 0 8px 0;">Lonjakan perlu diperiksa konteks trennya, tetapi tidak otomatis membuktikan sensor rusak.</p>
+          <div style="position:relative;height:180px;width:100%;">
+            <canvas id="modal-context-chart"></canvas>
+          </div>
+          <div id="modal-nearby-strip" class="nearby-strip mt-8"></div>
+        </div>
+
+        <div id="modal-investigation-panel" class="panel mt-12">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <h4 style="margin:0;">3. Investigasi Penyebab &amp; Keputusan Analis</h4>
+            <span id="modal-decision-badge" class="badge badge-slate hidden"></span>
+          </div>
+          <div id="modal-decision-summary" class="alert alert-info hidden mb-12"></div>
+          <form id="modal-investigate-form">
+            <div class="investigation-checklist">
+              <label class="check-item"><input type="checkbox" id="inv-chk-meteo" /> Apakah ada kondisi meteorologis yang menjelaskan perubahan?</label>
+              <label class="check-item"><input type="checkbox" id="inv-chk-tech" /> Apakah ada gangguan teknis atau faktor eksternal (mis. kapal besar di sekitar sensor)?</label>
+              <label class="check-item"><input type="checkbox" id="inv-chk-obs" /> Apakah perlu konfirmasi kepada Observer?</label>
+            </div>
+
+            <div class="form-group mt-12">
+              <label>Kemungkinan Penyebab (Klasifikasi Investigasi)</label>
+              <div class="cause-grid">
+                <label class="choice-card">
+                  <input type="radio" name="cause_category" value="Faktor Alam" required />
+                  <div><strong>Faktor Alam</strong><span>Cuaca ekstrem atau perubahan meteorologis</span></div>
+                </label>
+                <label class="choice-card">
+                  <input type="radio" name="cause_category" value="Faktor Teknis" />
+                  <div><strong>Faktor Teknis</strong><span>Sensor, perangkat, atau gangguan lingkungan sekitar</span></div>
+                </label>
+                <label class="choice-card">
+                  <input type="radio" name="cause_category" value="Masalah Data" />
+                  <div><strong>Masalah Data</strong><span>Kesalahan pencatatan, transmisi, atau data kosong</span></div>
+                </label>
+                <label class="choice-card">
+                  <input type="radio" name="cause_category" value="Belum Diketahui" />
+                  <div><strong>Belum Diketahui</strong><span>Memerlukan pemeriksaan tambahan</span></div>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-group mt-12">
+              <label>Keputusan Analis</label>
+              <div class="decision-grid">
+                <label class="choice-card">
+                  <input type="radio" name="analyst_decision" value="Pertahankan" required />
+                  <div><strong>Pertahankan</strong><span>Pertahankan sebagai data yang dapat diterima</span></div>
+                </label>
+                <label class="choice-card">
+                  <input type="radio" name="analyst_decision" value="Tandai Suspect" />
+                  <div><strong>Tandai Suspect</strong><span>Tandai sebagai data mencurigakan &amp; perlu perhatian</span></div>
+                </label>
+                <label class="choice-card">
+                  <input type="radio" name="analyst_decision" value="Koreksi" />
+                  <div><strong>Koreksi Data</strong><span>Koreksi data setelah ada dasar yang cukup</span></div>
+                </label>
+                <label class="choice-card">
+                  <input type="radio" name="analyst_decision" value="Interpolasi" />
+                  <div><strong>Interpolasi</strong><span>Estimasi linear dari nilai valid sebelum &amp; sesudah</span></div>
+                </label>
+                <label class="choice-card">
+                  <input type="radio" name="analyst_decision" value="Biarkan Kosong" />
+                  <div><strong>Biarkan Kosong</strong><span>Biarkan kosong jika data tidak dapat dipulihkan</span></div>
+                </label>
+              </div>
+            </div>
+
+            <div id="modal-corrected-value-wrap" class="form-group hidden mt-8">
+              <label for="modal-corrected-value">Nilai Koreksi Baru (<span id="modal-corrected-unit">-</span>)</label>
+              <input id="modal-corrected-value" type="number" step="any" placeholder="Masukkan nilai hasil koreksi..." />
+            </div>
+
+            <div class="form-group mt-8">
+              <label for="modal-decision-reason">Alasan Keputusan <span class="muted small">(Wajib diisi untuk Audit Trail)</span></label>
+              <textarea id="modal-decision-reason" rows="2" placeholder="Tuliskan dasar meteorologis, hasil konfirmasi Observer, atau alasan keputusan analis..." required></textarea>
+            </div>
+
+            <div class="modal-action-btns">
+              <button type="submit" id="modal-investigate-save-btn" class="btn btn-primary">Simpan Keputusan Investigasi</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="panel mt-12">
+          <h4 id="modal-sop-title">4. Rancangan Panduan SOP Penanganan</h4>
           <ol id="modal-sop-steps" class="sop-steps"></ol>
         </div>
 
         <div id="modal-action-panel" class="panel mt-12">
-          <h4>4. Update Status Penyelesaian, Pengembalian Forecaster &amp; Eskalasi</h4>
+          <h4>5. Update Status Penyelesaian, Pengembalian Forecaster &amp; Eskalasi</h4>
           <form id="modal-update-form">
             <div class="form-row-2">
               <div class="form-group">
@@ -714,7 +956,7 @@
         </div>
 
         <div class="panel mt-12">
-          <h4>5. Riwayat Jejak Audit Kasus Ini</h4>
+          <h4>6. Riwayat Jejak Audit Kasus Ini</h4>
           <div id="modal-history-list" class="history-timeline"></div>
         </div>
       </div>
